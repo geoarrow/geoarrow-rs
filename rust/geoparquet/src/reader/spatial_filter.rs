@@ -1,12 +1,12 @@
-use std::collections::HashSet;
 use std::fmt::Debug;
 use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Float32Type, Float64Type};
-use arrow_array::{Array, Float32Array, Float64Array, Scalar};
+use arrow_array::{Array, BooleanArray, Float32Array, Float64Array, Scalar};
 use arrow_buffer::ScalarBuffer;
 use arrow_ord::cmp::{gt_eq, lt_eq};
+use arrow_schema::ArrowError;
 use geo_traits::{CoordTrait, RectTrait};
 use geo_types::{CoordNum, Rect, coord};
 use geoarrow_array::GeoArrowArrayAccessor;
@@ -201,6 +201,28 @@ fn upcast_float_array(array: &Float32Array) -> Float64Array {
     Float64Array::new(values, nulls)
 }
 
+/// Mask of rows whose bounds intersect the query bounds.
+// TODO: do this in one pass instead of four?
+fn intersects_mask(
+    bbox_query: &Rect,
+    xmin_col: &Float64Array,
+    ymin_col: &Float64Array,
+    xmax_col: &Float64Array,
+    ymax_col: &Float64Array,
+) -> Result<BooleanArray, ArrowError> {
+    let minx_scalar = Scalar::new(Float64Array::from(vec![bbox_query.min().x()]));
+    let miny_scalar = Scalar::new(Float64Array::from(vec![bbox_query.min().y()]));
+    let maxx_scalar = Scalar::new(Float64Array::from(vec![bbox_query.max().x()]));
+    let maxy_scalar = Scalar::new(Float64Array::from(vec![bbox_query.max().y()]));
+    let minx_cmp = gt_eq(xmax_col, &minx_scalar)?;
+    let miny_cmp = gt_eq(ymax_col, &miny_scalar)?;
+    let maxx_cmp = lt_eq(xmin_col, &maxx_scalar)?;
+    let maxy_cmp = lt_eq(ymin_col, &maxy_scalar)?;
+    let first = arrow_arith::boolean::and(&minx_cmp, &miny_cmp)?;
+    let second = arrow_arith::boolean::and(&first, &maxx_cmp)?;
+    arrow_arith::boolean::and(&second, &maxy_cmp)
+}
+
 /// Construct an [ArrowPredicate] used for spatial filtering when the input is encoded as a native
 /// geometry.
 fn construct_native_predicate(
@@ -230,25 +252,7 @@ fn construct_native_predicate(
         let xmax_col = Float64Array::new(rect_arr.upper().raw_buffers()[0].clone(), nulls.cloned());
         let ymax_col = Float64Array::new(rect_arr.upper().raw_buffers()[1].clone(), nulls.cloned());
 
-        // Construct the bounding box from user input
-        let minx_scalar = Scalar::new(Float64Array::from(vec![bbox_query.min().x()]));
-        let miny_scalar = Scalar::new(Float64Array::from(vec![bbox_query.min().y()]));
-        let maxx_scalar = Scalar::new(Float64Array::from(vec![bbox_query.max().x()]));
-        let maxy_scalar = Scalar::new(Float64Array::from(vec![bbox_query.max().y()]));
-
-        // Perform bbox comparison
-        // TODO: do this in one pass instead of four?
-        let minx_cmp = gt_eq(&xmax_col, &minx_scalar).unwrap();
-        let miny_cmp = gt_eq(&ymax_col, &miny_scalar).unwrap();
-        let maxx_cmp = lt_eq(&xmin_col, &maxx_scalar).unwrap();
-        let maxy_cmp = lt_eq(&ymin_col, &maxy_scalar).unwrap();
-
-        // AND together the results
-        let first = arrow_arith::boolean::and(&minx_cmp, &miny_cmp).unwrap();
-        let second = arrow_arith::boolean::and(&first, &maxx_cmp).unwrap();
-        let third = arrow_arith::boolean::and(&second, &maxy_cmp).unwrap();
-
-        Ok(third)
+        intersects_mask(&bbox_query, &xmin_col, &ymin_col, &xmax_col, &ymax_col)
     });
     Ok(Box::new(predicate))
 }
@@ -260,118 +264,92 @@ fn construct_bbox_columns_predicate(
     bbox_cols: ParquetBboxStatistics,
     bbox_query: Rect,
 ) -> GeoArrowResult<Box<dyn ArrowPredicate>> {
-    let mask = ProjectionMask::leaves(
-        parquet_schema,
-        [
-            bbox_cols.minx_col,
-            bbox_cols.miny_col,
-            bbox_cols.maxx_col,
-            bbox_cols.maxy_col,
-        ],
-    );
-
-    // The GeoParquet spec allows the bounding box columns to be either Double or Float data type.
-    // We need to know which type it is so that we can downcast the produced Arrow arrays to the
-    // correct type.
-    let mut column_types = HashSet::with_capacity(4);
-    column_types.insert(parquet_schema.column(bbox_cols.minx_col).physical_type());
-    column_types.insert(parquet_schema.column(bbox_cols.miny_col).physical_type());
-    column_types.insert(parquet_schema.column(bbox_cols.maxx_col).physical_type());
-    column_types.insert(parquet_schema.column(bbox_cols.maxy_col).physical_type());
-    if column_types.len() != 1 {
-        return Err(GeoArrowError::GeoParquet(format!(
-            "Expected one column type for GeoParquet bbox columns, got {column_types:?}",
-        )));
-    }
-
-    let column_type = column_types.drain().next().unwrap();
-    if !(matches!(column_type, parquet::basic::Type::FLOAT)
-        || matches!(column_type, parquet::basic::Type::DOUBLE))
+    // The predicate reads batch.column(0) as the covering struct.
+    let root = bbox_cols.minx_col_path.first();
+    if bbox_cols.miny_col_path.first() != root
+        || bbox_cols.maxx_col_path.first() != root
+        || bbox_cols.maxy_col_path.first() != root
     {
         return Err(GeoArrowError::GeoParquet(format!(
-            "Expected column type for GeoParquet bbox column to be FLOAT or DOUBLE, got {column_type:?}",
+            "GeoParquet bbox covering paths must share the same root column, got {:?}, {:?}, {:?}, {:?}",
+            bbox_cols.minx_col_path,
+            bbox_cols.miny_col_path,
+            bbox_cols.maxx_col_path,
+            bbox_cols.maxy_col_path
         )));
     }
 
-    // Note: the GeoParquet specification declares that these columns MUST be named xmin, ymin,
-    // xmax, ymax. But the Overture data does not yet comply with this, so we follow the user
-    // input.
-    let minx_struct_field_name = bbox_cols.minx_col_path.last().unwrap().clone();
-    let miny_struct_field_name = bbox_cols.miny_col_path.last().unwrap().clone();
-    let maxx_struct_field_name = bbox_cols.maxx_col_path.last().unwrap().clone();
-    let maxy_struct_field_name = bbox_cols.maxy_col_path.last().unwrap().clone();
+    let paths = [
+        bbox_cols.minx_col_path,
+        bbox_cols.miny_col_path,
+        bbox_cols.maxx_col_path,
+        bbox_cols.maxy_col_path,
+    ];
+    if let Some(path) = paths.iter().find(|path| path.len() != 2) {
+        return Err(GeoArrowError::GeoParquet(format!(
+            "Expected a GeoParquet bbox covering path of the form [column, field], got {path:?}",
+        )));
+    }
+    let [xmin_name, ymin_name, xmax_name, ymax_name] = paths.map(|path| path[1].clone());
 
+    let leaf_columns = [
+        bbox_cols.minx_col,
+        bbox_cols.miny_col,
+        bbox_cols.maxx_col,
+        bbox_cols.maxy_col,
+    ];
+
+    // The GeoParquet spec allows the bounding box columns to be either Double or Float data type.
+    for column in leaf_columns {
+        let column_type = parquet_schema.column(column).physical_type();
+        if !matches!(
+            column_type,
+            parquet::basic::Type::FLOAT | parquet::basic::Type::DOUBLE
+        ) {
+            return Err(GeoArrowError::GeoParquet(format!(
+                "Expected column type for GeoParquet bbox column to be FLOAT or DOUBLE, got {column_type:?}",
+            )));
+        }
+    }
+
+    let mask = ProjectionMask::leaves(parquet_schema, leaf_columns);
     let predicate = ArrowPredicateFn::new(mask, move |batch| {
-        let struct_col = batch.column(0).as_struct();
-
-        let struct_fields = struct_col.fields();
-        let (xmin_struct_idx, _) = struct_fields.find(&minx_struct_field_name).unwrap();
-        let (ymin_struct_idx, _) = struct_fields.find(&miny_struct_field_name).unwrap();
-        let (xmax_struct_idx, _) = struct_fields.find(&maxx_struct_field_name).unwrap();
-        let (ymax_struct_idx, _) = struct_fields.find(&maxy_struct_field_name).unwrap();
-
-        let (xmin_col, ymin_col, xmax_col, ymax_col) = match column_type {
-            parquet::basic::Type::FLOAT => {
-                let minx_col = struct_col
-                    .column(xmin_struct_idx)
-                    .as_primitive::<Float32Type>();
-                let miny_col = struct_col
-                    .column(ymin_struct_idx)
-                    .as_primitive::<Float32Type>();
-                let maxx_col = struct_col
-                    .column(xmax_struct_idx)
-                    .as_primitive::<Float32Type>();
-                let maxy_col = struct_col
-                    .column(ymax_struct_idx)
-                    .as_primitive::<Float32Type>();
-
-                (
-                    &upcast_float_array(minx_col),
-                    &upcast_float_array(miny_col),
-                    &upcast_float_array(maxx_col),
-                    &upcast_float_array(maxy_col),
-                )
-            }
-            parquet::basic::Type::DOUBLE => {
-                let minx_col = struct_col
-                    .column(xmin_struct_idx)
-                    .as_primitive::<Float64Type>();
-                let miny_col = struct_col
-                    .column(ymin_struct_idx)
-                    .as_primitive::<Float64Type>();
-                let maxx_col = struct_col
-                    .column(xmax_struct_idx)
-                    .as_primitive::<Float64Type>();
-                let maxy_col = struct_col
-                    .column(ymax_struct_idx)
-                    .as_primitive::<Float64Type>();
-                (minx_col, miny_col, maxx_col, maxy_col)
-            }
-            _ => unreachable!(),
+        let struct_col = batch.column(0).as_struct_opt().ok_or_else(|| {
+            ArrowError::ComputeError(
+                "GeoParquet bbox covering root column is not a struct".to_string(),
+            )
+        })?;
+        let child = |name: &str| {
+            let column = struct_col.column_by_name(name).ok_or_else(|| {
+                ArrowError::ComputeError(format!("GeoParquet bbox covering field {name} not found"))
+            })?;
+            bbox_child_f64(column)
         };
 
-        // Construct the bounding box from user input
-        let minx_scalar = Scalar::new(Float64Array::from(vec![bbox_query.min().x()]));
-        let miny_scalar = Scalar::new(Float64Array::from(vec![bbox_query.min().y()]));
-        let maxx_scalar = Scalar::new(Float64Array::from(vec![bbox_query.max().x()]));
-        let maxy_scalar = Scalar::new(Float64Array::from(vec![bbox_query.max().y()]));
-
-        // Perform bbox comparison
-        // TODO: do this in one pass instead of four?
-        let minx_cmp = gt_eq(&xmax_col, &minx_scalar).unwrap();
-        let miny_cmp = gt_eq(&ymax_col, &miny_scalar).unwrap();
-        let maxx_cmp = lt_eq(&xmin_col, &maxx_scalar).unwrap();
-        let maxy_cmp = lt_eq(&ymin_col, &maxy_scalar).unwrap();
-
-        // AND together the results
-        let first = arrow_arith::boolean::and(&minx_cmp, &miny_cmp).unwrap();
-        let second = arrow_arith::boolean::and(&first, &maxx_cmp).unwrap();
-        let third = arrow_arith::boolean::and(&second, &maxy_cmp).unwrap();
-
-        Ok(third)
+        intersects_mask(
+            &bbox_query,
+            &child(&xmin_name)?,
+            &child(&ymin_name)?,
+            &child(&xmax_name)?,
+            &child(&ymax_name)?,
+        )
     });
 
     Ok(Box::new(predicate))
+}
+
+/// Read a bbox struct child as Float64, upcasting Float32.
+fn bbox_child_f64(array: &Arc<dyn Array>) -> Result<Float64Array, ArrowError> {
+    if let Some(float64) = array.as_primitive_opt::<Float64Type>() {
+        Ok(float64.clone())
+    } else if let Some(float32) = array.as_primitive_opt::<Float32Type>() {
+        Ok(upcast_float_array(float32))
+    } else {
+        Err(ArrowError::ComputeError(format!(
+            "Expected GeoParquet bbox covering field to decode as Float32 or Float64, got {:?}",
+            array.data_type()
+        )))
+    }
 }
 
 /// Check whether two paths are equal
@@ -399,14 +377,21 @@ fn parse_statistics_f64(column_meta: &ColumnChunkMetaData) -> GeoArrowResult<(f6
             "No statistics for column {}",
             column_meta.column_path()
         )))?;
+    // Statistics can carry a null count and no minimum or maximum value.
+    let missing_min_max = || {
+        GeoArrowError::GeoParquet(format!(
+            "Statistics for column {} have no min/max values",
+            column_meta.column_path()
+        ))
+    };
     match stats {
         Statistics::Double(typed_stats) => Ok((
-            *typed_stats.min_opt().unwrap(),
-            *typed_stats.max_opt().unwrap(),
+            *typed_stats.min_opt().ok_or_else(missing_min_max)?,
+            *typed_stats.max_opt().ok_or_else(missing_min_max)?,
         )),
         Statistics::Float(typed_stats) => Ok((
-            *typed_stats.min_opt().unwrap() as f64,
-            *typed_stats.max_opt().unwrap() as f64,
+            *typed_stats.min_opt().ok_or_else(missing_min_max)? as f64,
+            *typed_stats.max_opt().ok_or_else(missing_min_max)? as f64,
         )),
         st => Err(GeoArrowError::GeoParquet(format!(
             "Unexpected statistics type: {st:?}",
@@ -433,4 +418,49 @@ fn rect_intersects<T: CoordNum>(a: &impl RectTrait<T = T>, b: &impl RectTrait<T 
     }
 
     true
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use crate::test::schema_descr;
+
+    #[test]
+    fn statistics_without_min_max_error() {
+        let descr = schema_descr("message schema { required double x; }");
+        let column_meta = ColumnChunkMetaData::builder(descr.column(0))
+            .set_statistics(Statistics::double(None, None, None, Some(4), false))
+            .build()
+            .unwrap();
+        let err = parse_statistics_f64(&column_meta).unwrap_err();
+        assert!(err.to_string().contains("min/max"));
+    }
+
+    /// Statistics accept these coverings, the row filter does not.
+    #[test]
+    fn row_filter_rejects_nonstandard_coverings() {
+        let query = Rect::new(coord! { x: 0., y: 0. }, coord! { x: 1., y: 1. });
+        let cases = [
+            (
+                "message schema { required double a; required double b; required double c; required double d; }",
+                serde_json::json!({"xmin": ["a"], "ymin": ["b"], "xmax": ["c"], "ymax": ["d"]}),
+                "same root column",
+            ),
+            (
+                "message schema { required group props { required group bbox { required double xmin; required double ymin; required double xmax; required double ymax; } } }",
+                serde_json::json!({
+                    "xmin": ["props", "bbox", "xmin"], "ymin": ["props", "bbox", "ymin"],
+                    "xmax": ["props", "bbox", "xmax"], "ymax": ["props", "bbox", "ymax"]
+                }),
+                "[column, field]",
+            ),
+        ];
+        for (message_type, covering, expected) in cases {
+            let descr = schema_descr(message_type);
+            let covering: GeoParquetBboxCovering = serde_json::from_value(covering).unwrap();
+            let stats = ParquetBboxStatistics::try_new(&descr, &covering).unwrap();
+            let err = bbox_arrow_predicate(&descr, stats, query).err().unwrap();
+            assert!(err.to_string().contains(expected), "{expected}");
+        }
+    }
 }
