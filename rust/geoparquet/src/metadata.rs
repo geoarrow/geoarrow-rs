@@ -575,7 +575,7 @@ impl GeoParquetMetadata {
             .unwrap_or(first_name)
             .to_string();
         Ok(Some(Self {
-            version: "2.0.0".to_string(),
+            version: GeoParquetVersion::V2_0.as_str().to_string(),
             primary_column,
             columns,
         }))
@@ -696,6 +696,29 @@ impl GeoParquetMetadata {
                         self.primary_column
                     )))?;
             Ok((&self.primary_column, column_meta))
+        }
+    }
+}
+
+/// A GeoParquet specification version to write.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum GeoParquetVersion {
+    /// GeoParquet 1.0.0
+    V1_0,
+    /// GeoParquet 1.1.0
+    V1_1,
+    /// GeoParquet 2.0.0
+    #[default]
+    V2_0,
+}
+
+impl GeoParquetVersion {
+    /// The version string of the `geo` metadata key.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::V1_0 => "1.0.0",
+            Self::V1_1 => "1.1.0",
+            Self::V2_0 => "2.0.0",
         }
     }
 }

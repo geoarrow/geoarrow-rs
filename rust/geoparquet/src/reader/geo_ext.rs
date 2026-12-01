@@ -189,6 +189,7 @@ mod test {
     use geo_types::coord;
     use parquet::arrow::ArrowWriter;
     use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+    use parquet::basic::LogicalType;
     use parquet::file::metadata::KeyValue;
     use parquet::file::properties::WriterProperties;
 
@@ -199,6 +200,156 @@ mod test {
         buf.extend_from_slice(&x.to_le_bytes());
         buf.extend_from_slice(&y.to_le_bytes());
         buf
+    }
+
+    fn write_geoparquet(
+        batch: &RecordBatch,
+        options: &crate::writer::GeoParquetWriterOptions,
+    ) -> ParquetRecordBatchReaderBuilder<Bytes> {
+        use crate::writer::GeoParquetRecordBatchEncoder;
+
+        let mut encoder = GeoParquetRecordBatchEncoder::try_new(&batch.schema(), options).unwrap();
+        let mut buf = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut buf, encoder.target_schema(), None).unwrap();
+        writer
+            .write(&encoder.encode_record_batch(batch).unwrap())
+            .unwrap();
+        writer.append_key_value_metadata(encoder.into_keyvalue().unwrap());
+        writer.close().unwrap();
+        ParquetRecordBatchReaderBuilder::try_new(Bytes::from(buf)).unwrap()
+    }
+
+    fn wkb_points(metadata: geoarrow_schema::Metadata) -> RecordBatch {
+        use geoarrow_schema::WkbType;
+
+        let field = Field::new("geometry", DataType::Binary, true)
+            .with_extension_type(WkbType::new(metadata.into()));
+        let points = BinaryArray::from_iter_values([wkb_point(1.0, 2.0), wkb_point(3.0, 4.0)]);
+        RecordBatch::try_new(Arc::new(Schema::new(vec![field])), vec![Arc::new(points)]).unwrap()
+    }
+
+    fn logical_type(builder: &ParquetRecordBatchReaderBuilder<Bytes>) -> Option<LogicalType> {
+        builder.parquet_schema().columns()[0]
+            .self_type()
+            .get_basic_info()
+            .logical_type_ref()
+            .cloned()
+    }
+
+    /// Without a covering, 2.0 output prunes from the native statistics.
+    #[test]
+    fn v2_unknown_crs_round_trip() {
+        let builder = write_geoparquet(&wkb_points(Default::default()), &Default::default());
+        let geo_meta = builder.geoparquet_metadata().unwrap().unwrap();
+        assert_eq!(geo_meta.version, "2.0.0");
+        assert_eq!(
+            geo_meta.columns["geometry"].crs,
+            Some(serde_json::Value::Null)
+        );
+        assert_eq!(
+            logical_type(&builder),
+            Some(LogicalType::geometry(Some("srid:0".to_string())))
+        );
+
+        let hit = Rect::new(coord! { x: 0.0, y: 0.0 }, coord! { x: 10.0, y: 10.0 });
+        let miss = Rect::new(coord! { x: 100.0, y: 100.0 }, coord! { x: 110.0, y: 110.0 });
+        assert_eq!(
+            builder
+                .intersecting_row_groups(hit, &geo_meta, None)
+                .unwrap(),
+            vec![0]
+        );
+        assert!(
+            builder
+                .intersecting_row_groups(miss, &geo_meta, None)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn v2_crs_and_edges_match_the_logical_type() {
+        use geoarrow_schema::{Crs, Edges, Metadata};
+        use parquet::basic::EdgeInterpolationAlgorithm;
+
+        let projjson = serde_json::json!({"type": "GeographicCRS", "name": "custom"});
+        let metadata = Metadata::new(Crs::from_projjson(projjson.clone()), Some(Edges::Karney));
+        let builder = write_geoparquet(&wkb_points(metadata), &Default::default());
+        let column = &builder.geoparquet_metadata().unwrap().unwrap().columns["geometry"];
+        assert_eq!(column.crs, Some(projjson.clone()));
+        assert_eq!(column.edges.as_deref(), Some("karney"));
+        assert_eq!(
+            logical_type(&builder),
+            Some(LogicalType::geography(
+                Some(projjson.to_string()),
+                Some(EdgeInterpolationAlgorithm::KARNEY)
+            ))
+        );
+    }
+
+    #[test]
+    fn v1_1_output_keeps_plain_byte_array() {
+        use crate::metadata::GeoParquetVersion;
+        use crate::writer::GeoParquetWriterOptions;
+
+        let options = GeoParquetWriterOptions {
+            version: GeoParquetVersion::V1_1,
+            ..Default::default()
+        };
+        let builder = write_geoparquet(&wkb_points(Default::default()), &options);
+        let geo_meta = builder.geoparquet_metadata().unwrap().unwrap();
+        assert_eq!(geo_meta.version, "1.1.0");
+        assert_eq!(geo_meta.columns["geometry"].crs, None);
+        assert_eq!(logical_type(&builder), None);
+    }
+
+    #[test]
+    fn v2_crs84_authority_code_needs_no_projjson() {
+        use geoarrow_schema::{Crs, Metadata};
+
+        let metadata = Metadata::new(Crs::from_authority_code("EPSG:4326".to_string()), None);
+        let builder = write_geoparquet(&wkb_points(metadata), &Default::default());
+        let column = &builder.geoparquet_metadata().unwrap().unwrap().columns["geometry"];
+        assert_eq!(column.crs, None);
+        assert_eq!(logical_type(&builder), Some(LogicalType::geometry(None)));
+    }
+
+    #[test]
+    fn v2_bbox_has_m_only_with_z() {
+        use geoarrow_array::GeoArrowArray;
+        use geoarrow_array::builder::PointBuilder;
+        use geoarrow_schema::{Dimension, PointType};
+
+        use crate::metadata::GeoParquetBbox;
+
+        let cases = [
+            (
+                "POINT M (1 2 100)",
+                Dimension::XYM,
+                GeoParquetBbox::XY([1.0, 2.0, 1.0, 2.0]),
+            ),
+            (
+                "POINT ZM (1 2 3 100)",
+                Dimension::XYZM,
+                GeoParquetBbox::XYZM([1.0, 2.0, 3.0, 100.0, 1.0, 2.0, 3.0, 100.0]),
+            ),
+        ];
+        for (wkt, dimension, expected) in cases {
+            let wkt: wkt::Wkt<f64> = wkt.parse().unwrap();
+            let wkt::Wkt::Point(point) = wkt else {
+                panic!("not a point");
+            };
+            let mut points = PointBuilder::new(PointType::new(dimension, Default::default()));
+            points.push_point(Some(&point));
+            let points = points.finish();
+            let schema = Schema::new(vec![points.data_type().to_field("geometry", true)]);
+            let batch =
+                RecordBatch::try_new(Arc::new(schema), vec![points.to_array_ref()]).unwrap();
+
+            let builder = write_geoparquet(&batch, &Default::default());
+            let column = &builder.geoparquet_metadata().unwrap().unwrap().columns["geometry"];
+            assert_eq!(column.bbox, Some(expected));
+        }
     }
 
     /// The covering fields can come in any order.

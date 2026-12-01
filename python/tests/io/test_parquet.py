@@ -83,11 +83,12 @@ def test_write_wkb():
         writer.write_table(table)
 
     gpq_meta = json.loads(pq.read_metadata("points.parquet").metadata[b"geo"])
-    assert gpq_meta["version"] == "1.1.0"
+    assert gpq_meta["version"] == "2.0.0"
     assert gpq_meta["primary_column"] == "geometry"
     assert gpq_meta["columns"]["geometry"] == {
         "encoding": "WKB",
         "geometry_types": ["Point"],
+        "crs": None,
         "bbox": [1.0, 4.0, 3.0, 6.0],
     }
 
@@ -106,11 +107,12 @@ def test_write_wkb_covering():
         writer.write_table(table)
 
     gpq_meta = json.loads(pq.read_metadata("points.parquet").metadata[b"geo"])
-    assert gpq_meta["version"] == "1.1.0"
+    assert gpq_meta["version"] == "2.0.0"
     assert gpq_meta["primary_column"] == "geometry"
     assert gpq_meta["columns"]["geometry"] == {
         "encoding": "WKB",
         "geometry_types": ["Point"],
+        "crs": None,
         "bbox": [1.0, 4.0, 3.0, 6.0],
         "covering": {
             "bbox": {
@@ -148,7 +150,7 @@ def test_write_geoarrow():
     arr = GeoArray(gpd.GeoSeries(geoms).to_arrow("geoarrow"))
     table = Table.from_arrays([arr], names=["geometry"])
     with GeoParquetWriter(
-        "points.parquet", table.schema, encoding="geoarrow"
+        "points.parquet", table.schema, encoding="geoarrow", version="1.1"
     ) as writer:
         writer.write_table(table)
 
@@ -175,7 +177,7 @@ def test_write_geoarrow_xyz():
     arr = GeoArray(gpd.GeoSeries(geoms).to_arrow("geoarrow"))
     table = Table.from_arrays([arr], names=["geometry"])
     with GeoParquetWriter(
-        "points.parquet", table.schema, encoding="geoarrow"
+        "points.parquet", table.schema, encoding="geoarrow", version="1.1"
     ) as writer:
         writer.write_table(table)
 
@@ -211,7 +213,7 @@ def test_write_crs():
         writer.write_table(table)
 
     gpq_meta = json.loads(pq.read_metadata("points.parquet").metadata[b"geo"])
-    assert gpq_meta["version"] == "1.1.0"
+    assert gpq_meta["version"] == "2.0.0"
     assert gpq_meta["primary_column"] == "geometry"
     assert gpq_meta["columns"]["geometry"]["encoding"] == "WKB"
     assert gpq_meta["columns"]["geometry"]["geometry_types"] == ["Point"]

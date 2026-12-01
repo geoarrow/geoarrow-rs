@@ -6,6 +6,7 @@ use crate::input::sync::FileWriter;
 use crate::input::{AnyFileReader, construct_reader};
 
 use arrow::datatypes::SchemaRef;
+use geoparquet::metadata::GeoParquetVersion;
 use geoparquet::reader::{GeoParquetReaderBuilder, GeoParquetRecordBatchReader};
 use geoparquet::writer::{GeoParquetRecordBatchEncoder, GeoParquetWriterOptionsBuilder};
 use parquet::arrow::ArrowWriter;
@@ -142,6 +143,24 @@ impl From<GeoParquetEncoding> for geoparquet::writer::GeoParquetWriterEncoding {
     }
 }
 
+pub struct PyGeoParquetVersion(GeoParquetVersion);
+
+impl<'a, 'py> FromPyObject<'a, 'py> for PyGeoParquetVersion {
+    type Error = PyErr;
+
+    fn extract(ob: Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
+        let s: String = ob.extract()?;
+        match s.as_str() {
+            "1.0" => Ok(Self(GeoParquetVersion::V1_0)),
+            "1.1" => Ok(Self(GeoParquetVersion::V1_1)),
+            "2.0" => Ok(Self(GeoParquetVersion::V2_0)),
+            _ => Err(PyValueError::new_err(
+                "Unexpected GeoParquet version. Should be one of '1.0', '1.1' or '2.0'.",
+            )),
+        }
+    }
+}
+
 pub struct PyWriterVersion(WriterVersion);
 
 impl<'a, 'py> FromPyObject<'a, 'py> for PyWriterVersion {
@@ -178,8 +197,9 @@ impl<'a, 'py> FromPyObject<'a, 'py> for PyCompression {
         compression = PyCompression(Compression::ZSTD(Default::default())),
         writer_version = PyWriterVersion(WriterVersion::PARQUET_2_0),
         generate_covering = false,
+        version = PyGeoParquetVersion(GeoParquetVersion::V2_0),
     ),
-    text_signature = "(table, file, *, encoding = 'WKB', compression = 'zstd(1)', writer_version = 'parquet_2_0', generate_covering = False)")
+    text_signature = "(table, file, *, encoding = 'WKB', compression = 'zstd(1)', writer_version = 'parquet_2_0', generate_covering = False, version = '2.0')")
 ]
 pub fn write_parquet(
     table: AnyRecordBatch,
@@ -188,6 +208,7 @@ pub fn write_parquet(
     compression: Option<PyCompression>,
     writer_version: Option<PyWriterVersion>,
     generate_covering: bool,
+    version: PyGeoParquetVersion,
 ) -> PyGeoArrowResult<()> {
     let writer = PyGeoParquetWriter::new(
         file,
@@ -196,6 +217,7 @@ pub fn write_parquet(
         compression,
         writer_version,
         generate_covering,
+        version,
     )?;
     let reader = table.into_reader()?;
     for batch in reader {
@@ -219,6 +241,7 @@ impl PyGeoParquetWriter {
         compression: Option<PyCompression>,
         writer_version: Option<PyWriterVersion>,
         generate_covering: bool,
+        version: PyGeoParquetVersion,
     ) -> PyGeoArrowResult<Self> {
         let mut writer_properties = WriterProperties::builder();
 
@@ -232,6 +255,7 @@ impl PyGeoParquetWriter {
 
         let options_builder = GeoParquetWriterOptionsBuilder::default()
             .set_crs_transform(Box::new(PyprojCRSTransform::new()))
+            .set_version(version.0)
             .set_encoding(encoding.into())
             .set_generate_covering(generate_covering);
 
@@ -260,10 +284,12 @@ impl PyGeoParquetWriter {
             compression = PyCompression(Compression::ZSTD(Default::default())),
             writer_version = PyWriterVersion(WriterVersion::PARQUET_2_0),
             generate_covering = false,
+            version = PyGeoParquetVersion(GeoParquetVersion::V2_0),
         ),
-        text_signature = "(file, schema, *, encoding='WKB', compression='zstd(1)', writer_version='parquet_2_0', generate_covering=False)")
+        text_signature = "(file, schema, *, encoding='WKB', compression='zstd(1)', writer_version='parquet_2_0', generate_covering=False, version='2.0')")
     ]
     #[new]
+    #[allow(clippy::too_many_arguments)]
     pub fn py_new(
         py: Python,
         file: Py<PyAny>,
@@ -272,6 +298,7 @@ impl PyGeoParquetWriter {
         compression: Option<PyCompression>,
         writer_version: Option<PyWriterVersion>,
         generate_covering: bool,
+        version: PyGeoParquetVersion,
     ) -> PyGeoArrowResult<Self> {
         Self::new(
             file.extract(py)?,
@@ -280,6 +307,7 @@ impl PyGeoParquetWriter {
             compression,
             writer_version,
             generate_covering,
+            version,
         )
     }
 

@@ -19,9 +19,11 @@ pub struct BoundingRect {
     minx: f64,
     miny: f64,
     minz: f64,
+    minm: f64,
     maxx: f64,
     maxy: f64,
     maxz: f64,
+    maxm: f64,
 }
 
 impl BoundingRect {
@@ -31,9 +33,11 @@ impl BoundingRect {
             minx: f64::INFINITY,
             miny: f64::INFINITY,
             minz: f64::INFINITY,
+            minm: f64::INFINITY,
             maxx: -f64::INFINITY,
             maxy: -f64::INFINITY,
             maxz: -f64::INFINITY,
+            maxm: -f64::INFINITY,
         }
     }
 
@@ -69,33 +73,34 @@ impl BoundingRect {
         }
     }
 
+    pub fn minm(&self) -> Option<f64> {
+        (self.minm != f64::INFINITY).then_some(self.minm)
+    }
+
+    pub fn maxm(&self) -> Option<f64> {
+        (self.maxm != -f64::INFINITY).then_some(self.maxm)
+    }
+
     pub fn add_coord(&mut self, coord: &impl CoordTrait<T = f64>) {
-        let x = coord.x();
-        let y = coord.y();
-        let z = coord.nth(2);
+        use geo_traits::Dimensions;
 
-        if x < self.minx {
-            self.minx = x;
+        let (z, m) = match coord.dim() {
+            Dimensions::Xyz => (coord.nth(2), None),
+            Dimensions::Xym => (None, coord.nth(2)),
+            Dimensions::Xyzm => (coord.nth(2), coord.nth(3)),
+            _ => (None, None),
+        };
+        self.minx = self.minx.min(coord.x());
+        self.miny = self.miny.min(coord.y());
+        self.maxx = self.maxx.max(coord.x());
+        self.maxy = self.maxy.max(coord.y());
+        if let Some(z) = z {
+            self.minz = self.minz.min(z);
+            self.maxz = self.maxz.max(z);
         }
-        if y < self.miny {
-            self.miny = y;
-        }
-        if let Some(z) = z
-            && z < self.minz
-        {
-            self.minz = z;
-        }
-
-        if x > self.maxx {
-            self.maxx = x;
-        }
-        if y > self.maxy {
-            self.maxy = y;
-        }
-        if let Some(z) = z
-            && z > self.maxz
-        {
-            self.maxz = z;
+        if let Some(m) = m {
+            self.minm = self.minm.min(m);
+            self.maxm = self.maxm.max(m);
         }
     }
 
@@ -173,7 +178,8 @@ impl BoundingRect {
     }
 
     pub fn update(&mut self, other: &BoundingRect) {
-        self.add_rect(other)
+        // Not add_rect: its corners are 2D, so Z and M of later batches would be lost.
+        *self = *self + *other;
     }
 }
 
@@ -191,9 +197,11 @@ impl Add for BoundingRect {
             minx: self.minx.min(rhs.minx),
             miny: self.miny.min(rhs.miny),
             minz: self.minz.min(rhs.minz),
+            minm: self.minm.min(rhs.minm),
             maxx: self.maxx.max(rhs.maxx),
             maxy: self.maxy.max(rhs.maxy),
             maxz: self.maxz.max(rhs.maxz),
+            maxm: self.maxm.max(rhs.maxm),
         }
     }
 }
@@ -325,4 +333,28 @@ fn impl_total_bounds<'a>(arr: &'a impl GeoArrowArrayAccessor<'a>) -> GeoArrowRes
     }
 
     Ok(rect)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::BoundingRect;
+
+    #[test]
+    fn update_merges_z_and_m() {
+        let coord = |v: f64| wkt::types::Coord {
+            x: v,
+            y: v,
+            z: Some(v),
+            m: Some(v),
+        };
+        let mut a = BoundingRect::new();
+        a.add_coord(&coord(1.0));
+        let mut b = BoundingRect::new();
+        b.add_coord(&coord(2.0));
+        a.update(&b);
+        assert_eq!(
+            (a.minz(), a.maxz(), a.minm(), a.maxm()),
+            (Some(1.0), Some(2.0), Some(1.0), Some(2.0))
+        );
+    }
 }

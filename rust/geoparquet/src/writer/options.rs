@@ -2,18 +2,19 @@ use std::collections::HashMap;
 
 use geoarrow_schema::crs::CrsTransform;
 
+use crate::metadata::GeoParquetVersion;
+
 /// Allowed encodings when writing to GeoParquet
 #[derive(Copy, Clone, Default)]
 #[allow(clippy::upper_case_acronyms)]
 pub enum GeoParquetWriterEncoding {
     /// Well-known binary geometry encoding
     ///
-    /// This is the only encoding supported in GeoParquet version 1.0, so if you wish to maintain
-    /// compatibility with that version, you must choose WKB.
+    /// This is the only encoding supported in GeoParquet versions 1.0 and 2.0.
     #[default]
     WKB,
 
-    /// GeoArrow-native encoding. This is supported as of GeoParquet version 1.1.
+    /// GeoArrow-native encoding. This is supported only in GeoParquet version 1.1.
     GeoArrow,
 }
 
@@ -50,6 +51,7 @@ impl ColumnOptions {
 pub struct GeoParquetWriterOptionsBuilder {
     /// Primary geometry column name.
     primary_column: Option<String>,
+    version: GeoParquetVersion,
     crs_transform: Option<Box<dyn CrsTransform>>,
     default_column_properties: ColumnOptions,
     column_properties: HashMap<String, ColumnOptions>,
@@ -103,6 +105,12 @@ impl GeoParquetWriterOptionsBuilder {
         self
     }
 
+    /// Set the GeoParquet version to write. The default is [`GeoParquetVersion::V2_0`].
+    pub fn set_version(mut self, value: GeoParquetVersion) -> Self {
+        self.version = value;
+        self
+    }
+
     /// Set the default encoding for all geometry columns.
     pub fn set_encoding(mut self, value: GeoParquetWriterEncoding) -> Self {
         self.default_column_properties.set_encoding(value);
@@ -125,6 +133,7 @@ impl GeoParquetWriterOptionsBuilder {
     pub fn build(self) -> GeoParquetWriterOptions {
         GeoParquetWriterOptions {
             primary_column: self.primary_column,
+            version: self.version,
             crs_transform: self.crs_transform,
             default_column_properties: self.default_column_properties,
             column_properties: self.column_properties,
@@ -136,6 +145,7 @@ impl GeoParquetWriterOptionsBuilder {
 #[derive(Default)]
 pub struct GeoParquetWriterOptions {
     pub(crate) primary_column: Option<String>,
+    pub(crate) version: GeoParquetVersion,
     pub(crate) crs_transform: Option<Box<dyn CrsTransform>>,
     pub(crate) default_column_properties: ColumnOptions,
     pub(crate) column_properties: HashMap<String, ColumnOptions>,
