@@ -18,7 +18,7 @@ trait ArrowReaderMetadataExt {
     /// Access the [ArrowReaderMetadata] of this builder.
     fn reader_metadata(&self) -> &ArrowReaderMetadata;
 
-    /// The number of rows in this file.
+    /// The number of rows in this file, erroring on an invalid footer row count.
     fn num_rows(&self) -> GeoArrowResult<usize> {
         let num_rows = self.reader_metadata().metadata().file_metadata().num_rows();
         usize::try_from(num_rows).map_err(|_| {
@@ -131,7 +131,7 @@ impl GeoParquetReaderMetadata {
         )
     }
 
-    /// The number of rows in this file.
+    /// The number of rows in this file, erroring on an invalid footer row count.
     pub fn num_rows(&self) -> GeoArrowResult<usize> {
         self.meta.num_rows()
     }
@@ -249,13 +249,14 @@ impl GeoParquetDatasetMetadata {
             return Err(GeoArrowError::GeoParquet("No files provided".to_string()));
         }
 
-        let mut schema: Option<SchemaRef> = None;
+        let mut schema: Option<(SchemaRef, &str)> = None;
         let mut geo_meta: Option<GeoParquetMetadata> = None;
-        for meta in metas.values() {
-            if let Some(_prior_schema) = &schema {
-                // TODO: check that schemas are equivalent
-            } else {
-                schema = Some(meta.schema().clone());
+        for (path, meta) in metas.iter() {
+            match &schema {
+                Some((first, first_path)) => {
+                    check_dataset_schema(first, first_path, meta.schema(), path)?
+                }
+                None => schema = Some((meta.schema().clone(), path)),
             }
 
             if let Some(new_geo_meta) =
@@ -270,9 +271,10 @@ impl GeoParquetDatasetMetadata {
             }
         }
 
+        let (schema, _) = schema.unwrap();
         Ok(Self {
             files: metas,
-            schema: schema.unwrap(),
+            schema,
             geo_meta: geo_meta
                 .ok_or(GeoArrowError::GeoParquet(
                     "Expected GeoParquet dataset to have Geo metadata".to_string(),
@@ -291,7 +293,7 @@ impl GeoParquetDatasetMetadata {
         &self.geo_meta
     }
 
-    /// The total number of rows across all files.
+    /// The total number of rows across all files, erroring on an invalid or overflowing count.
     pub fn num_rows(&self) -> GeoArrowResult<usize> {
         self.files.values().try_fold(0usize, |acc, file| {
             acc.checked_add(file.num_rows()?).ok_or_else(|| {
@@ -349,6 +351,41 @@ impl GeoParquetDatasetMetadata {
     }
 }
 
+/// Check that a dataset file has the first file's field names, nullability and data types, as
+/// a dataset read requires. Field metadata may differ.
+fn check_dataset_schema(
+    first: &SchemaRef,
+    first_path: &str,
+    schema: &SchemaRef,
+    path: &str,
+) -> GeoArrowResult<()> {
+    if first.fields().len() != schema.fields().len() {
+        return Err(GeoArrowError::GeoParquet(format!(
+            "Arrow schema of file {path} has {} columns but file {first_path} has {}",
+            schema.fields().len(),
+            first.fields().len()
+        )));
+    }
+
+    for (first_field, field) in first.fields().iter().zip(schema.fields()) {
+        if first_field.name() != field.name()
+            || first_field.is_nullable() != field.is_nullable()
+            || !first_field.data_type().equals_datatype(field.data_type())
+        {
+            return Err(GeoArrowError::GeoParquet(format!(
+                "Arrow schema of file {path} does not match file {first_path}: field {} ({}, nullable {}) vs field {} ({}, nullable {})",
+                field.name(),
+                field.data_type(),
+                field.is_nullable(),
+                first_field.name(),
+                first_field.data_type(),
+                first_field.is_nullable()
+            )));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod test {
     use super::*;
@@ -359,6 +396,15 @@ mod test {
         let meta = arrow_meta(schema_descr("message schema { required double x; }"), -5);
         let err = ArrowReaderMetadataExt::num_rows(&meta).unwrap_err();
         assert!(err.to_string().contains("invalid row count"));
+    }
+
+    #[test]
+    fn dataset_with_mismatched_schemas_errors() {
+        let a = arrow_meta(schema_descr("message schema { required double x; }"), 0);
+        let b = arrow_meta(schema_descr("message schema { required int64 y; }"), 0);
+        let metas = IndexMap::from([("a".to_string(), a), ("b".to_string(), b)]);
+        let err = GeoParquetDatasetMetadata::from_files(metas).err().unwrap();
+        assert!(err.to_string().contains("does not match"));
     }
 
     #[test]
@@ -378,5 +424,22 @@ mod test {
         let meta = GeoParquetReaderMetadata::new(arrow, geo_meta);
         let err = meta.row_group_bounds(0, None).unwrap_err();
         assert!(err.to_string().contains("out of range"));
+    }
+
+    #[test]
+    fn dataset_schema_check_ignores_field_metadata_only() {
+        use arrow_schema::{DataType, Field, Schema};
+
+        let first: SchemaRef =
+            Arc::new(Schema::new(vec![Field::new("name", DataType::Utf8, false)]));
+        let with_metadata: SchemaRef = Arc::new(Schema::new(vec![
+            Field::new("name", DataType::Utf8, false)
+                .with_metadata([("PARQUET:field_id".to_string(), "1".to_string())]),
+        ]));
+        assert!(check_dataset_schema(&first, "a", &with_metadata, "b").is_ok());
+
+        let nullable: SchemaRef =
+            Arc::new(Schema::new(vec![Field::new("name", DataType::Utf8, true)]));
+        assert!(check_dataset_schema(&first, "a", &nullable, "b").is_err());
     }
 }
