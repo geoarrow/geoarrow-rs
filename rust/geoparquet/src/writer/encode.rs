@@ -169,3 +169,46 @@ fn encode_native_column(geo_arr: &dyn GeoArrowArray) -> ArrayRef {
         _ => geo_arr.to_array_ref(),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use arrow_array::RecordBatch;
+    use arrow_array::array::BinaryArray;
+    use arrow_schema::Schema;
+    use geoarrow_array::GeoArrowArray;
+    use geoarrow_array::array::WkbArray;
+    use geoarrow_schema::{GeoArrowType, WkbType};
+
+    use crate::metadata::GeoParquetMetadata;
+    use crate::writer::{GeoParquetRecordBatchEncoder, GeoParquetWriterOptions};
+
+    // https://github.com/geoarrow/geoarrow-rs/issues/1485
+    #[test]
+    fn all_null_geometry_omits_bbox() {
+        let geometry = WkbArray::new(
+            BinaryArray::from(vec![None::<&[u8]>, None::<&[u8]>]),
+            Default::default(),
+        );
+        let field = GeoArrowType::Wkb(WkbType::new(Default::default())).to_field("geometry", true);
+        let schema = Schema::new(vec![field]);
+        let batch =
+            RecordBatch::try_new(Arc::new(schema.clone()), vec![geometry.to_array_ref()]).unwrap();
+
+        let options = GeoParquetWriterOptions::default();
+        let mut encoder = GeoParquetRecordBatchEncoder::try_new(&schema, &options).unwrap();
+        encoder.encode_record_batch(&batch).unwrap();
+        let metadata = encoder.into_geoparquet_metadata();
+        let column = metadata.columns.get("geometry").unwrap();
+        assert!(
+            column.bbox.is_none(),
+            "an all-null geometry column should not write a bbox"
+        );
+
+        // The emitted metadata must be parseable by our own reader; non-finite
+        // bounds serialize to JSON nulls and previously failed here.
+        let json = serde_json::to_value(&metadata).unwrap();
+        serde_json::from_value::<GeoParquetMetadata>(json).unwrap();
+    }
+}

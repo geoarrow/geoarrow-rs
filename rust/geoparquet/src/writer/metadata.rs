@@ -231,22 +231,26 @@ impl ColumnInfo {
             Edges::Spherical => Some("spherical".to_string()),
             _ => None,
         });
-        let bbox = if let Some(bbox) = self.bbox {
-            if let (Some(minz), Some(maxz)) = (bbox.minz(), bbox.maxz()) {
-                Some(vec![
-                    bbox.minx(),
-                    bbox.miny(),
-                    minz,
-                    bbox.maxx(),
-                    bbox.maxy(),
-                    maxz,
-                ])
-            } else {
-                Some(vec![bbox.minx(), bbox.miny(), bbox.maxx(), bbox.maxy()])
-            }
-        } else {
-            None
-        };
+        let bbox = self
+            .bbox
+            // An all-null (or empty) geometry column leaves the accumulated bounds at
+            // their infinite identity values; JSON serializes infinities as null,
+            // which produces metadata that fails GeoParquet's own reader.
+            .filter(|bbox| bbox.minx().is_finite())
+            .map(|bbox| {
+                if let (Some(minz), Some(maxz)) = (bbox.minz(), bbox.maxz()) {
+                    vec![
+                        bbox.minx(),
+                        bbox.miny(),
+                        minz,
+                        bbox.maxx(),
+                        bbox.maxy(),
+                        maxz,
+                    ]
+                } else {
+                    vec![bbox.minx(), bbox.miny(), bbox.maxx(), bbox.maxy()]
+                }
+            });
         let covering = if let Some(covering_name) = self.covering_name {
             let bbox_covering = GeoParquetBboxCovering {
                 xmin: vec![covering_name.clone(), "xmin".to_string()],
