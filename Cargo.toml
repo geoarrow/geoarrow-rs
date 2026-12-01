@@ -43,9 +43,9 @@ bytes = "1.10.0"
 chrono = { version = "0.4.41", default-features = false }
 flatgeobuf = { version = "6.0.1", default-features = false }
 futures = "0.3"
-geo = "0.33.1"
+geo = "0.34.0"
 geo-traits = "0.3.0"
-geo-types = "0.7.16"
+geo-types = "0.7.21"
 geoarrow-array = { path = "rust/geoarrow-array", version = "0.10.0" }
 geoarrow-cast = { path = "rust/geoarrow-cast", version = "0.10.0" }
 geoarrow-expr-geo = { path = "rust/geoarrow-expr-geo", version = "0.10.0" }
