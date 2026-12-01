@@ -74,6 +74,19 @@ impl GeoParquetColumnEncoding {
         };
         Ok(new_encoding)
     }
+
+    /// The geometry type and list nesting depth of a native encoding, or `None` for WKB.
+    pub(crate) fn native_layout(&self) -> Option<(GeoParquetGeometryType, usize)> {
+        match self {
+            Self::WKB => None,
+            Self::Point => Some((GeoParquetGeometryType::Point, 0)),
+            Self::LineString => Some((GeoParquetGeometryType::LineString, 1)),
+            Self::Polygon => Some((GeoParquetGeometryType::Polygon, 2)),
+            Self::MultiPoint => Some((GeoParquetGeometryType::MultiPoint, 1)),
+            Self::MultiLineString => Some((GeoParquetGeometryType::MultiLineString, 2)),
+            Self::MultiPolygon => Some((GeoParquetGeometryType::MultiPolygon, 3)),
+        }
+    }
 }
 
 impl Display for GeoParquetColumnEncoding {
