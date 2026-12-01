@@ -14,12 +14,17 @@ use geoarrow_schema::{
     LineStringType, Metadata, MultiLineStringType, MultiPointType, MultiPolygonType, PointType,
     PolygonType,
 };
-use parquet::file::metadata::FileMetaData;
-use serde::{Deserialize, Serialize};
+use parquet::basic::{EdgeInterpolationAlgorithm, LogicalType};
+use parquet::file::metadata::{FileMetaData, KeyValue};
+use parquet::schema::types::SchemaDescriptor;
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use serde_with::{DeserializeFromStr, SerializeDisplay};
 
 use crate::writer::GeoParquetWriterEncoding;
+
+// https://github.com/geoarrow/geoarrow-rs/pull/1159#issuecomment-2904610370
+pub(crate) const INFERRED_PRIMARY_COLUMN_NAMES: [&str; 2] = ["geometry", "geography"];
 
 /// The actual encoding of the geometry in the Parquet file.
 ///
@@ -507,13 +512,14 @@ pub struct GeoParquetMetadata {
 impl GeoParquetMetadata {
     /// Construct a [`GeoParquetMetadata`] from Parquet [`FileMetaData`]
     ///
-    /// Returns `None` if the file does not contain GeoParquet metadata (i.e. there is no `geo`
-    /// key). Returns `Some(Err(...))` if the metadata is present but cannot be parsed.
+    /// For a file without a `geo` key, the metadata comes from its GEOMETRY and GEOGRAPHY
+    /// columns. Returns `None` if the file has neither. Returns `Some(Err(...))` if the metadata
+    /// is present but cannot be parsed.
     pub fn from_parquet_meta(metadata: &FileMetaData) -> Option<GeoArrowResult<Self>> {
         let kv_metadata = metadata.key_value_metadata();
 
-        if let Some(metadata) = kv_metadata {
-            for kv in metadata {
+        if let Some(kvs) = kv_metadata {
+            for kv in kvs {
                 if kv.key == "geo" {
                     return kv.value.as_ref().map(|value| {
                         serde_json::from_str(value)
@@ -523,7 +529,56 @@ impl GeoParquetMetadata {
             }
         }
 
-        None
+        Self::from_logical_types(metadata.schema_descr(), kv_metadata).transpose()
+    }
+
+    /// Synthesize metadata from top-level GEOMETRY and GEOGRAPHY columns, which GeoParquet 2.0
+    /// readers must accept without a `geo` key.
+    fn from_logical_types(
+        parquet_schema: &SchemaDescriptor,
+        key_value_metadata: Option<&Vec<KeyValue>>,
+    ) -> GeoArrowResult<Option<Self>> {
+        let mut columns = HashMap::new();
+        for field in parquet_schema.root_schema().get_fields() {
+            let (crs, edges) = match field.get_basic_info().logical_type_ref() {
+                Some(LogicalType::Geometry(geometry)) => (geometry.crs.as_deref(), None),
+                Some(LogicalType::Geography(geography)) => (
+                    geography.crs.as_deref(),
+                    Some(edges_for_algorithm(
+                        geography.algorithm().unwrap_or_default(),
+                    )?),
+                ),
+                _ => continue,
+            };
+            let (crs, parquet_crs) = parquet_crs(crs, key_value_metadata)?;
+            let column = GeoParquetColumnMetadata {
+                encoding: GeoParquetColumnEncoding::WKB,
+                geometry_types: HashSet::new(),
+                crs,
+                orientation: None,
+                edges: edges.map(|edges| edges_name(edges).to_string()),
+                bbox: None,
+                epoch: None,
+                covering: None,
+                large_offsets: false,
+                parquet_crs,
+            };
+            columns.insert(field.name().to_string(), column);
+        }
+
+        let Some(first_name) = columns.keys().min() else {
+            return Ok(None);
+        };
+        let primary_column = INFERRED_PRIMARY_COLUMN_NAMES
+            .into_iter()
+            .find(|name| columns.contains_key(*name))
+            .unwrap_or(first_name)
+            .to_string();
+        Ok(Some(Self {
+            version: "2.0.0".to_string(),
+            primary_column,
+            columns,
+        }))
     }
 
     /// Merge another file's metadata into this one. The result does not depend on file order,
@@ -576,13 +631,9 @@ impl GeoParquetMetadata {
     }
 
     /// Assert that this metadata is compatible with another metadata instance, erroring if not
+    ///
+    /// Version strings may differ, so a dataset can mix 1.1 and 2.0 files.
     pub fn try_compatible_with(&self, other: &GeoParquetMetadata) -> GeoArrowResult<()> {
-        if self.version.as_str() != other.version.as_str() {
-            return Err(GeoArrowError::GeoParquet(
-                "Different GeoParquet versions".to_string(),
-            ));
-        }
-
         if self.primary_column.as_str() != other.primary_column.as_str() {
             return Err(GeoArrowError::GeoParquet(
                 "Different GeoParquet primary columns".to_string(),
@@ -608,20 +659,13 @@ impl GeoParquetMetadata {
                 )));
             }
 
-            match (left.crs.as_ref(), right.crs.as_ref()) {
-                (Some(left_crs), Some(right_crs)) => {
-                    if left_crs != right_crs {
-                        return Err(GeoArrowError::GeoParquet(format!(
-                            "Different GeoParquet CRS for column {key}",
-                        )));
-                    }
-                }
-                (Some(_), None) | (None, Some(_)) => {
-                    return Err(GeoArrowError::GeoParquet(format!(
-                        "Different GeoParquet CRS for column {key}",
-                    )));
-                }
-                (None, None) => (),
+            // Older writers omitted `crs` for an unknown CRS, so null matches a missing key.
+            let left_crs = left.crs.as_ref().filter(|crs| !crs.is_null());
+            let right_crs = right.crs.as_ref().filter(|crs| !crs.is_null());
+            if left_crs != right_crs || left.parquet_crs != right.parquet_crs {
+                return Err(GeoArrowError::GeoParquet(format!(
+                    "Different GeoParquet CRS for column {key}",
+                )));
             }
         }
 
@@ -742,6 +786,7 @@ pub struct GeoParquetColumnMetadata {
     /// In addition, the following rules are used:
     ///
     /// - In case of 3D geometries, a `" Z"` suffix gets added (e.g. `["Point Z"]`).
+    /// - In case of measured geometries, a `" M"` or `" ZM"` suffix gets added (GeoParquet 2.0).
     /// - A list of multiple values indicates that multiple geometry types are present (e.g.
     ///   `["Polygon", "MultiPolygon"]`).
     /// - An empty array explicitly signals that the geometry types are not known.
@@ -756,8 +801,13 @@ pub struct GeoParquetColumnMetadata {
     /// [PROJJSON](https://proj.org/specifications/projjson.html) object representing the
     /// Coordinate Reference System (CRS) of the geometry. If the field is not provided, the
     /// default CRS is [OGC:CRS84](https://www.opengis.net/def/crs/OGC/1.3/CRS84), which means the
-    /// data in this column must be stored in longitude, latitude based on the WGS84 datum.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// data in this column must be stored in longitude, latitude based on the WGS84 datum. A
+    /// `null` value means that the CRS is unknown.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_crs",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub crs: Option<Value>,
 
     /// Winding order of exterior ring of polygons. If present must be `"counterclockwise"`;
@@ -766,8 +816,9 @@ pub struct GeoParquetColumnMetadata {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub orientation: Option<String>,
 
-    /// Name of the coordinate system for the edges. Must be one of `"planar"` or `"spherical"`.
-    /// The default value is `"planar"`.
+    /// Name of the coordinate system for the edges: `"planar"` or `"spherical"`, and from
+    /// GeoParquet 2.0 also `"vincenty"`, `"thomas"`, `"andoyer"` or `"karney"`. The default value
+    /// is `"planar"`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub edges: Option<String>,
 
@@ -797,6 +848,11 @@ pub struct GeoParquetColumnMetadata {
     // but it is used internally when determining how to encode the column
     #[serde(skip)]
     pub large_offsets: bool,
+
+    /// A CRS from a Parquet logical type that has no PROJJSON form, for metadata synthesized
+    /// from a file without a `geo` key.
+    #[serde(skip)]
+    pub(crate) parquet_crs: Option<Crs>,
 }
 
 impl GeoParquetColumnMetadata {
@@ -820,21 +876,86 @@ impl GeoParquetColumnMetadata {
 
 impl From<GeoParquetColumnMetadata> for Metadata {
     fn from(value: GeoParquetColumnMetadata) -> Self {
-        let edges = if let Some(edges) = value.edges {
-            if edges.as_str() == "spherical" {
-                Some(Edges::Spherical)
-            } else {
-                None
-            }
-        } else {
-            None
+        // "planar" is not an `Edges` value, so it maps to `None`.
+        let edges = value
+            .edges
+            .and_then(|name| serde_json::from_value(Value::String(name)).ok());
+        let crs = match (value.parquet_crs, value.crs) {
+            (Some(crs), _) => crs,
+            (None, None | Some(Value::Null)) => Crs::default(),
+            (None, Some(projjson)) => Crs::from_projjson(projjson),
         };
-        if let Some(crs) = value.crs {
-            Metadata::new(Crs::from_projjson(crs), edges)
-        } else {
-            Metadata::default()
-        }
+        Metadata::new(crs, edges)
     }
+}
+
+fn edges_for_algorithm(algorithm: EdgeInterpolationAlgorithm) -> GeoArrowResult<Edges> {
+    match algorithm {
+        EdgeInterpolationAlgorithm::SPHERICAL => Ok(Edges::Spherical),
+        EdgeInterpolationAlgorithm::VINCENTY => Ok(Edges::Vincenty),
+        EdgeInterpolationAlgorithm::THOMAS => Ok(Edges::Thomas),
+        EdgeInterpolationAlgorithm::ANDOYER => Ok(Edges::Andoyer),
+        EdgeInterpolationAlgorithm::KARNEY => Ok(Edges::Karney),
+        // Reading an unknown algorithm as planar would change what the edges mean.
+        other => Err(GeoArrowError::GeoParquet(format!(
+            "Unknown edge interpolation algorithm: {other:?}"
+        ))),
+    }
+}
+
+/// The `geo` metadata `edges` name of an [`Edges`] value.
+pub(crate) fn edges_name(edges: Edges) -> &'static str {
+    match edges {
+        Edges::Spherical => "spherical",
+        Edges::Vincenty => "vincenty",
+        Edges::Thomas => "thomas",
+        Edges::Andoyer => "andoyer",
+        Edges::Karney => "karney",
+    }
+}
+
+/// Split a Parquet logical-type `crs` into the `geo` metadata `crs` and, when the property names
+/// a CRS without PROJJSON, that CRS. See the GeoParquet 2.0 table in "`crs` Parquet property".
+fn parquet_crs(
+    crs: Option<&str>,
+    key_value_metadata: Option<&Vec<KeyValue>>,
+) -> GeoArrowResult<(Option<Value>, Option<Crs>)> {
+    let Some(crs) = crs.map(str::trim) else {
+        return Ok((None, None));
+    };
+    let projjson = if crs.starts_with('{') {
+        Some(crs)
+    } else if let Some(key) = crs.strip_prefix("projjson:") {
+        let value = key_value_metadata
+            .and_then(|kvs| kvs.iter().find(|kv| kv.key == key))
+            .and_then(|kv| kv.value.as_deref())
+            .ok_or_else(|| {
+                GeoArrowError::GeoParquet(format!(
+                    "Parquet crs property references missing file metadata key {key}"
+                ))
+            })?;
+        Some(value)
+    } else {
+        None
+    };
+    if let Some(projjson) = projjson {
+        let value = serde_json::from_str(projjson).map_err(|err| {
+            GeoArrowError::GeoParquet(format!("Invalid PROJJSON in Parquet crs property: {err}"))
+        })?;
+        return Ok((Some(value), None));
+    }
+
+    let named = match crs.strip_prefix("srid:") {
+        Some("0") => None,
+        Some(srid) => Some(Crs::from_srid(srid.to_string())),
+        None => Some(Crs::from_authority_code(crs.to_string())),
+    };
+    Ok((Some(Value::Null), named))
+}
+
+/// Keep an explicit `null` (unknown CRS) apart from a missing key (OGC:CRS84).
+fn deserialize_crs<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(deserializer).map(Some)
 }
 
 // TODO: deduplicate with `resolve_types` in `downcast.rs`
@@ -970,6 +1091,82 @@ mod test {
             GeoParquetBbox::XYZM([0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0])
         );
         assert_eq!(serde_json::to_value(&bbox).unwrap(), xyzm);
+    }
+
+    #[test]
+    fn logical_types_synthesize_geo_metadata() {
+        use parquet::file::metadata::FileMetaData;
+
+        let descr = crate::test::geometry_schema_descr(LogicalType::geography(
+            Some("EPSG:32633".to_string()),
+            Some(EdgeInterpolationAlgorithm::KARNEY),
+        ));
+        let file_meta = FileMetaData::new(1, 0, None, None, descr, None);
+        let meta = GeoParquetMetadata::from_parquet_meta(&file_meta)
+            .unwrap()
+            .unwrap();
+        assert_eq!(meta.version, "2.0.0");
+        assert_eq!(meta.primary_column, "geometry");
+        let column = &meta.columns["geometry"];
+        assert!(matches!(column.encoding, GeoParquetColumnEncoding::WKB));
+        assert!(column.geometry_types.is_empty());
+        assert_eq!(column.crs, Some(Value::Null));
+        assert_eq!(column.edges.as_deref(), Some("karney"));
+
+        let geoarrow_meta = Metadata::from(column.clone());
+        assert_eq!(geoarrow_meta.edges(), Some(Edges::Karney));
+        assert_eq!(
+            geoarrow_meta.crs(),
+            &Crs::from_authority_code("EPSG:32633".to_string())
+        );
+
+        let descr = crate::test::schema_descr("message schema { required binary name; }");
+        let file_meta = FileMetaData::new(1, 0, None, None, descr, None);
+        assert!(GeoParquetMetadata::from_parquet_meta(&file_meta).is_none());
+    }
+
+    #[test]
+    fn parquet_crs_property_forms() {
+        let inline = parquet_crs(Some(r#"{"type": "GeographicCRS"}"#), None).unwrap();
+        assert_eq!(
+            inline,
+            (Some(serde_json::json!({"type": "GeographicCRS"})), None)
+        );
+
+        let kv = vec![KeyValue::new(
+            "my_crs".to_string(),
+            r#"{"a": 1}"#.to_string(),
+        )];
+        let referenced = parquet_crs(Some("projjson:my_crs"), Some(&kv)).unwrap();
+        assert_eq!(referenced, (Some(serde_json::json!({"a": 1})), None));
+        assert!(parquet_crs(Some("projjson:absent"), Some(&kv)).is_err());
+
+        assert_eq!(parquet_crs(None, None).unwrap(), (None, None));
+        assert_eq!(
+            parquet_crs(Some("srid:0"), None).unwrap(),
+            (Some(Value::Null), None)
+        );
+        assert_eq!(
+            parquet_crs(Some("srid:4326"), None).unwrap(),
+            (Some(Value::Null), Some(Crs::from_srid("4326".to_string())))
+        );
+        assert_eq!(
+            parquet_crs(Some("EPSG:4326"), None).unwrap(),
+            (
+                Some(Value::Null),
+                Some(Crs::from_authority_code("EPSG:4326".to_string()))
+            )
+        );
+    }
+
+    #[test]
+    fn null_crs_differs_from_missing_crs() {
+        let parse = |json| serde_json::from_value::<GeoParquetColumnMetadata>(json).unwrap();
+        let null = parse(serde_json::json!({"encoding": "WKB", "geometry_types": [], "crs": null}));
+        let missing = parse(serde_json::json!({"encoding": "WKB", "geometry_types": []}));
+        assert_eq!(null.crs, Some(Value::Null));
+        assert_eq!(missing.crs, None);
+        assert_eq!(serde_json::to_value(null).unwrap()["crs"], Value::Null);
     }
 
     #[test]

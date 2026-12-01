@@ -6,7 +6,10 @@ use parquet::arrow::arrow_reader::{ArrowPredicate, ArrowReaderBuilder, RowFilter
 
 use crate::metadata::GeoParquetMetadata;
 use crate::reader::parse::infer_geoarrow_schema;
-use crate::reader::spatial_filter::{ParquetBboxStatistics, bbox_arrow_predicate, bbox_row_groups};
+use crate::reader::spatial_filter::{
+    ParquetBboxStatistics, bbox_arrow_predicate, bbox_row_groups, geometry_leaf_index,
+    native_bbox_row_groups,
+};
 
 /// A trait that extends the [`ArrowReaderBuilder`] with methods for reading GeoParquet files.
 ///
@@ -154,16 +157,13 @@ impl<T> GeoParquetReaderBuilder for ArrowReaderBuilder<T> {
         column_name: Option<&str>,
     ) -> GeoArrowResult<Vec<usize>> {
         let (column_name, column_meta) = geo_metadata.geometry_column(column_name)?;
-        let bbox_covering =
-            column_meta
-                .bbox_covering(column_name)
-                .ok_or(GeoArrowError::GeoParquet(format!(
-                    "No covering metadata found for column: {column_name}",
-                )))?;
-
-        let bbox_cols = ParquetBboxStatistics::try_new(self.parquet_schema(), &bbox_covering)?;
-
-        bbox_row_groups(self.metadata().row_groups(), &bbox_cols, bbox)
+        if let Some(bbox_covering) = column_meta.bbox_covering(column_name) {
+            let bbox_cols = ParquetBboxStatistics::try_new(self.parquet_schema(), &bbox_covering)?;
+            bbox_row_groups(self.metadata().row_groups(), &bbox_cols, bbox)
+        } else {
+            let leaf_idx = geometry_leaf_index(self.parquet_schema(), column_name)?;
+            native_bbox_row_groups(self.metadata().row_groups(), leaf_idx, bbox)
+        }
     }
 
     fn with_intersecting_row_groups(

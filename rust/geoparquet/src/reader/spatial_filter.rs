@@ -180,6 +180,85 @@ pub(crate) fn bbox_row_groups(
     Ok(intersects_row_groups_idxs)
 }
 
+/// The leaf index of a top-level primitive geometry column, as GeoParquet 2.0 stores WKB.
+pub(crate) fn geometry_leaf_index(
+    parquet_schema: &SchemaDescriptor,
+    column_name: &str,
+) -> GeoArrowResult<usize> {
+    parquet_schema
+        .columns()
+        .iter()
+        .position(|column| column.path().parts() == [column_name])
+        .ok_or_else(|| {
+            GeoArrowError::GeoParquet(format!("No top-level primitive column named {column_name}"))
+        })
+}
+
+/// The bounds of one row group from the column's native geospatial statistics.
+///
+/// Returns `None` when the statistics have no bbox, as for a row group with only nulls.
+pub(crate) fn native_stats_bbox(
+    rg_meta: &RowGroupMetaData,
+    leaf_idx: usize,
+) -> GeoArrowResult<Option<Rect>> {
+    let column = rg_meta.column(leaf_idx);
+    let stats = column.geo_statistics().ok_or_else(|| {
+        GeoArrowError::GeoParquet(format!(
+            "No geospatial statistics for column {}",
+            column.column_path()
+        ))
+    })?;
+    let Some(bbox) = stats.bounding_box() else {
+        return Ok(None);
+    };
+    // xmin > xmax marks a box that crosses the antimeridian. Rect cannot hold that, so use the
+    // full longitude range.
+    let (xmin, xmax) = if bbox.get_xmin() > bbox.get_xmax() {
+        (-180.0, 180.0)
+    } else {
+        (bbox.get_xmin(), bbox.get_xmax())
+    };
+    Ok(Some(Rect::new(
+        coord! { x: xmin, y: bbox.get_ymin() },
+        coord! { x: xmax, y: bbox.get_ymax() },
+    )))
+}
+
+/// The bounds of each row group from native geospatial statistics, null where a row group has
+/// no bbox.
+pub(crate) fn native_stats_bboxes(
+    row_groups: &[RowGroupMetaData],
+    leaf_idx: usize,
+    metadata: Arc<Metadata>,
+) -> GeoArrowResult<RectArray> {
+    let rect_type = BoxType::new(Dimension::XY, metadata);
+    let mut builder = RectBuilder::with_capacity(rect_type, row_groups.len());
+    for rg_meta in row_groups {
+        builder.push_rect(native_stats_bbox(rg_meta, leaf_idx)?.as_ref());
+    }
+    Ok(builder.finish())
+}
+
+/// Row groups whose native geospatial statistics intersect the query, plus row groups with no
+/// bbox.
+pub(crate) fn native_bbox_row_groups(
+    row_groups: &[RowGroupMetaData],
+    leaf_idx: usize,
+    bbox_query: Rect,
+) -> GeoArrowResult<Vec<usize>> {
+    let mut intersects_row_groups_idxs = vec![];
+    for (row_group_idx, rg_meta) in row_groups.iter().enumerate() {
+        let keep = match native_stats_bbox(rg_meta, leaf_idx)? {
+            Some(bounds) => rect_intersects(&bounds, &bbox_query),
+            None => true,
+        };
+        if keep {
+            intersects_row_groups_idxs.push(row_group_idx);
+        }
+    }
+    Ok(intersects_row_groups_idxs)
+}
+
 pub(crate) fn bbox_arrow_predicate(
     parquet_schema: &SchemaDescriptor,
     bbox_cols: ParquetBboxStatistics,
@@ -424,6 +503,28 @@ fn rect_intersects<T: CoordNum>(a: &impl RectTrait<T = T>, b: &impl RectTrait<T 
 mod test {
     use super::*;
     use crate::test::schema_descr;
+
+    #[test]
+    fn native_stats_pruning_keeps_row_groups_without_bbox_and_across_antimeridian() {
+        use parquet::geospatial::bounding_box::BoundingBox;
+
+        let arrow = crate::test::native_stats_arrow_meta(&[
+            Some(BoundingBox::new(0.0, 1.0, 0.0, 1.0)),
+            None,
+            Some(BoundingBox::new(170.0, -170.0, 0.0, 1.0)),
+        ]);
+        let row_groups = arrow.metadata().row_groups();
+        let east = Rect::new(coord! { x: 175., y: 0. }, coord! { x: 178., y: 1. });
+        assert_eq!(
+            native_bbox_row_groups(row_groups, 0, east).unwrap(),
+            vec![1, 2]
+        );
+        let origin = Rect::new(coord! { x: 0., y: 0. }, coord! { x: 1., y: 1. });
+        assert_eq!(
+            native_bbox_row_groups(row_groups, 0, origin).unwrap(),
+            vec![0, 1, 2]
+        );
+    }
 
     #[test]
     fn statistics_without_min_max_error() {

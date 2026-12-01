@@ -16,13 +16,10 @@ use serde_json::Value;
 use crate::metadata::{
     GeoParquetBbox, GeoParquetBboxCovering, GeoParquetColumnEncoding, GeoParquetColumnMetadata,
     GeoParquetCovering, GeoParquetGeometryType, GeoParquetGeometryTypeAndDimension,
-    GeoParquetMetadata,
+    GeoParquetMetadata, INFERRED_PRIMARY_COLUMN_NAMES,
 };
 use crate::total_bounds::BoundingRect;
 use crate::writer::options::{GeoParquetWriterEncoding, GeoParquetWriterOptions};
-
-// https://github.com/geoarrow/geoarrow-rs/pull/1159#issuecomment-2904610370
-const INFERRED_PRIMARY_COLUMN_NAMES: [&str; 2] = ["geometry", "geography"];
 
 /// Information for one geometry column being written to Parquet
 pub(crate) struct ColumnInfo {
@@ -279,6 +276,7 @@ impl ColumnInfo {
             epoch: None,
             covering,
             large_offsets: self.large_offsets,
+            parquet_crs: None,
         };
         (self.name, column_meta)
     }

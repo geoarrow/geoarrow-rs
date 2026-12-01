@@ -11,7 +11,9 @@ use parquet::schema::types::SchemaDescriptor;
 
 use crate::metadata::GeoParquetMetadata;
 use crate::reader::parse::infer_geoarrow_schema;
-use crate::reader::spatial_filter::ParquetBboxStatistics;
+use crate::reader::spatial_filter::{
+    ParquetBboxStatistics, geometry_leaf_index, native_stats_bbox, native_stats_bboxes,
+};
 
 /// An extension trait to DRY some code across the file and dataset metadata.
 trait ArrowReaderMetadataExt {
@@ -80,7 +82,7 @@ impl GeoParquetReaderMetadata {
             Arc::new(geo_meta?)
         } else {
             return Err(GeoArrowError::GeoParquet(
-                "No `geo` key in Parquet metadata".to_string(),
+                "No `geo` key and no GEOMETRY or GEOGRAPHY column in Parquet metadata".to_string(),
             ));
         };
         Ok(Self { meta, geo_meta })
@@ -151,14 +153,6 @@ impl GeoParquetReaderMetadata {
         column_name: Option<&str>,
     ) -> GeoArrowResult<Option<geo_types::Rect>> {
         let (column_name, column_meta) = self.geo_meta.geometry_column(column_name)?;
-        let bbox_covering =
-            column_meta
-                .bbox_covering(column_name)
-                .ok_or(GeoArrowError::GeoParquet(format!(
-                    "No covering metadata found for column: {column_name}",
-                )))?;
-        let geo_statistics =
-            ParquetBboxStatistics::try_new(self.meta.parquet_schema(), &bbox_covering)?;
         let row_group_meta = self
             .meta
             .metadata()
@@ -170,7 +164,14 @@ impl GeoParquetReaderMetadata {
                     self.meta.metadata().num_row_groups()
                 ))
             })?;
-        Ok(Some(geo_statistics.get_bbox(row_group_meta)?))
+        if let Some(bbox_covering) = column_meta.bbox_covering(column_name) {
+            let geo_statistics =
+                ParquetBboxStatistics::try_new(self.meta.parquet_schema(), &bbox_covering)?;
+            Ok(Some(geo_statistics.get_bbox(row_group_meta)?))
+        } else {
+            let leaf_idx = geometry_leaf_index(self.meta.parquet_schema(), column_name)?;
+            native_stats_bbox(row_group_meta, leaf_idx)
+        }
     }
 
     /// Get the bounds of all row groups.
@@ -179,19 +180,15 @@ impl GeoParquetReaderMetadata {
     /// in the metadata.
     pub fn row_groups_bounds(&self, column_name: Option<&str>) -> GeoArrowResult<RectArray> {
         let (column_name, column_meta) = self.geo_meta.geometry_column(column_name)?;
-        let bbox_covering =
-            column_meta
-                .bbox_covering(column_name)
-                .ok_or(GeoArrowError::GeoParquet(format!(
-                    "No covering metadata found for column: {column_name}",
-                )))?;
-
-        let geo_statistics =
-            ParquetBboxStatistics::try_new(self.meta.parquet_schema(), &bbox_covering)?;
-        geo_statistics.get_bboxes(
-            self.meta.metadata().row_groups(),
-            Arc::new(column_meta.clone().into()),
-        )
+        let metadata = Arc::new(column_meta.clone().into());
+        if let Some(bbox_covering) = column_meta.bbox_covering(column_name) {
+            let geo_statistics =
+                ParquetBboxStatistics::try_new(self.meta.parquet_schema(), &bbox_covering)?;
+            geo_statistics.get_bboxes(self.meta.metadata().row_groups(), metadata)
+        } else {
+            let leaf_idx = geometry_leaf_index(self.meta.parquet_schema(), column_name)?;
+            native_stats_bboxes(self.meta.metadata().row_groups(), leaf_idx, metadata)
+        }
     }
 
     /// Access the bounding box of the given column for the entire file
@@ -424,6 +421,29 @@ mod test {
         let meta = GeoParquetReaderMetadata::new(arrow, geo_meta);
         let err = meta.row_group_bounds(0, None).unwrap_err();
         assert!(err.to_string().contains("out of range"));
+    }
+
+    #[test]
+    fn row_group_bounds_from_native_geo_statistics() {
+        use geoarrow_array::GeoArrowArray;
+        use parquet::geospatial::bounding_box::BoundingBox;
+
+        let arrow = crate::test::native_stats_arrow_meta(&[
+            Some(BoundingBox::new(1.0, 2.0, 3.0, 4.0)),
+            None,
+            Some(BoundingBox::new(170.0, -170.0, 0.0, 1.0)),
+        ]);
+        let meta = GeoParquetReaderMetadata::from_arrow_meta(arrow).unwrap();
+        assert_eq!(meta.geo_metadata().primary_column, "geometry");
+
+        let bounds = meta.row_group_bounds(0, None).unwrap().unwrap();
+        assert_eq!((bounds.min().x, bounds.max().y), (1.0, 4.0));
+        assert!(meta.row_group_bounds(1, None).unwrap().is_none());
+        let wrapped = meta.row_group_bounds(2, None).unwrap().unwrap();
+        assert_eq!((wrapped.min().x, wrapped.max().x), (-180.0, 180.0));
+
+        let all = meta.row_groups_bounds(None).unwrap();
+        assert_eq!((all.len(), all.is_null(1)), (3, true));
     }
 
     #[test]
