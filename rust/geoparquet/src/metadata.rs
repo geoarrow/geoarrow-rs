@@ -14,12 +14,17 @@ use geoarrow_schema::{
     LineStringType, Metadata, MultiLineStringType, MultiPointType, MultiPolygonType, PointType,
     PolygonType,
 };
-use parquet::file::metadata::FileMetaData;
-use serde::{Deserialize, Serialize};
+use parquet::basic::{EdgeInterpolationAlgorithm, LogicalType};
+use parquet::file::metadata::{FileMetaData, KeyValue};
+use parquet::schema::types::SchemaDescriptor;
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use serde_with::{DeserializeFromStr, SerializeDisplay};
 
 use crate::writer::GeoParquetWriterEncoding;
+
+// https://github.com/geoarrow/geoarrow-rs/pull/1159#issuecomment-2904610370
+pub(crate) const INFERRED_PRIMARY_COLUMN_NAMES: [&str; 2] = ["geometry", "geography"];
 
 /// The actual encoding of the geometry in the Parquet file.
 ///
@@ -73,6 +78,19 @@ impl GeoParquetColumnEncoding {
             },
         };
         Ok(new_encoding)
+    }
+
+    /// The geometry type and list nesting depth of a native encoding, or `None` for WKB.
+    pub(crate) fn native_layout(&self) -> Option<(GeoParquetGeometryType, usize)> {
+        match self {
+            Self::WKB => None,
+            Self::Point => Some((GeoParquetGeometryType::Point, 0)),
+            Self::LineString => Some((GeoParquetGeometryType::LineString, 1)),
+            Self::Polygon => Some((GeoParquetGeometryType::Polygon, 2)),
+            Self::MultiPoint => Some((GeoParquetGeometryType::MultiPoint, 1)),
+            Self::MultiLineString => Some((GeoParquetGeometryType::MultiLineString, 2)),
+            Self::MultiPolygon => Some((GeoParquetGeometryType::MultiPolygon, 3)),
+        }
     }
 }
 
@@ -494,13 +512,14 @@ pub struct GeoParquetMetadata {
 impl GeoParquetMetadata {
     /// Construct a [`GeoParquetMetadata`] from Parquet [`FileMetaData`]
     ///
-    /// Returns `None` if the file does not contain GeoParquet metadata (i.e. there is no `geo`
-    /// key). Returns `Some(Err(...))` if the metadata is present but cannot be parsed.
+    /// For a file without a `geo` key, the metadata comes from its GEOMETRY and GEOGRAPHY
+    /// columns. Returns `None` if the file has neither. Returns `Some(Err(...))` if the metadata
+    /// is present but cannot be parsed.
     pub fn from_parquet_meta(metadata: &FileMetaData) -> Option<GeoArrowResult<Self>> {
         let kv_metadata = metadata.key_value_metadata();
 
-        if let Some(metadata) = kv_metadata {
-            for kv in metadata {
+        if let Some(kvs) = kv_metadata {
+            for kv in kvs {
                 if kv.key == "geo" {
                     return kv.value.as_ref().map(|value| {
                         serde_json::from_str(value)
@@ -510,59 +529,96 @@ impl GeoParquetMetadata {
             }
         }
 
-        None
+        Self::from_logical_types(metadata.schema_descr(), kv_metadata).transpose()
     }
 
-    /// Update a GeoParquetMetadata from another file's metadata
-    ///
-    /// This will expand the bounding box of each geometry column to include the bounding box
-    /// defined in the other file's GeoParquet metadata
+    /// Synthesize metadata from top-level GEOMETRY and GEOGRAPHY columns, which GeoParquet 2.0
+    /// readers must accept without a `geo` key.
+    fn from_logical_types(
+        parquet_schema: &SchemaDescriptor,
+        key_value_metadata: Option<&Vec<KeyValue>>,
+    ) -> GeoArrowResult<Option<Self>> {
+        let mut columns = HashMap::new();
+        for field in parquet_schema.root_schema().get_fields() {
+            let (crs, edges) = match field.get_basic_info().logical_type_ref() {
+                Some(LogicalType::Geometry(geometry)) => (geometry.crs.as_deref(), None),
+                Some(LogicalType::Geography(geography)) => (
+                    geography.crs.as_deref(),
+                    Some(edges_for_algorithm(
+                        geography.algorithm().unwrap_or_default(),
+                    )?),
+                ),
+                _ => continue,
+            };
+            let (crs, parquet_crs) = parquet_crs(crs, key_value_metadata)?;
+            let column = GeoParquetColumnMetadata {
+                encoding: GeoParquetColumnEncoding::WKB,
+                geometry_types: HashSet::new(),
+                crs,
+                orientation: None,
+                edges: edges.map(|edges| edges_name(edges).to_string()),
+                bbox: None,
+                epoch: None,
+                covering: None,
+                large_offsets: false,
+                parquet_crs,
+            };
+            columns.insert(field.name().to_string(), column);
+        }
+
+        let Some(first_name) = columns.keys().min() else {
+            return Ok(None);
+        };
+        let primary_column = INFERRED_PRIMARY_COLUMN_NAMES
+            .into_iter()
+            .find(|name| columns.contains_key(*name))
+            .unwrap_or(first_name)
+            .to_string();
+        Ok(Some(Self {
+            version: GeoParquetVersion::V2_0.as_str().to_string(),
+            primary_column,
+            columns,
+        }))
+    }
+
+    /// Merge another file's metadata into this one. The result does not depend on file order,
+    /// except for the version string, which keeps the first file's value.
     pub fn try_update(&mut self, other: &GeoParquetMetadata) -> GeoArrowResult<()> {
         self.try_compatible_with(other)?;
         for (column_name, column_meta) in self.columns.iter_mut() {
-            let other_column_meta = other.columns.get(column_name.as_str()).unwrap();
+            let Some(other_column_meta) = other.columns.get(column_name.as_str()) else {
+                continue;
+            };
+
+            // Files of one dataset can list different types. An empty list means unknown.
+            if other_column_meta.geometry_types.is_empty() {
+                column_meta.geometry_types.clear();
+            } else if !column_meta.geometry_types.is_empty() {
+                column_meta
+                    .geometry_types
+                    .extend(other_column_meta.geometry_types.iter().cloned());
+            }
+
             match (column_meta.bbox.as_mut(), &other_column_meta.bbox) {
                 (Some(bbox), Some(other_bbox)) => {
-                    assert_eq!(bbox.len(), other_bbox.len());
-                    if bbox.len() == 4 {
-                        if other_bbox[0] < bbox[0] {
-                            bbox[0] = other_bbox[0];
-                        }
-                        if other_bbox[1] < bbox[1] {
-                            bbox[1] = other_bbox[1];
-                        }
-                        if other_bbox[2] > bbox[2] {
-                            bbox[2] = other_bbox[2];
-                        }
-                        if other_bbox[3] > bbox[3] {
-                            bbox[3] = other_bbox[3];
-                        }
-                    } else if bbox.len() == 6 {
-                        if other_bbox[0] < bbox[0] {
-                            bbox[0] = other_bbox[0];
-                        }
-                        if other_bbox[1] < bbox[1] {
-                            bbox[1] = other_bbox[1];
-                        }
-                        if other_bbox[2] < bbox[2] {
-                            bbox[2] = other_bbox[2];
-                        }
-                        if other_bbox[3] > bbox[3] {
-                            bbox[3] = other_bbox[3];
-                        }
-                        if other_bbox[4] > bbox[4] {
-                            bbox[4] = other_bbox[4];
-                        }
-                        if other_bbox[5] > bbox[5] {
-                            bbox[5] = other_bbox[5];
-                        }
-                    }
+                    bbox.expand_to_include(other_bbox).map_err(|_| {
+                        GeoArrowError::GeoParquet(format!(
+                            "Different bbox dimensions for column {column_name}",
+                        ))
+                    })?;
                 }
                 (None, Some(other_bbox)) => {
                     column_meta.bbox = Some(other_bbox.clone());
                 }
                 // If the RHS doesn't have a bbox, we don't need to update
                 (_, None) => {}
+            }
+        }
+
+        for (column_name, other_column_meta) in other.columns.iter() {
+            if !self.columns.contains_key(column_name) {
+                self.columns
+                    .insert(column_name.clone(), other_column_meta.clone());
             }
         }
         Ok(())
@@ -575,27 +631,19 @@ impl GeoParquetMetadata {
     }
 
     /// Assert that this metadata is compatible with another metadata instance, erroring if not
+    ///
+    /// Version strings may differ, so a dataset can mix 1.1 and 2.0 files.
     pub fn try_compatible_with(&self, other: &GeoParquetMetadata) -> GeoArrowResult<()> {
-        if self.version.as_str() != other.version.as_str() {
-            return Err(GeoArrowError::GeoParquet(
-                "Different GeoParquet versions".to_string(),
-            ));
-        }
-
         if self.primary_column.as_str() != other.primary_column.as_str() {
             return Err(GeoArrowError::GeoParquet(
                 "Different GeoParquet primary columns".to_string(),
             ));
         }
 
-        for key in self.columns.keys() {
-            let left = self.columns.get(key).unwrap();
-            let right = other
-                .columns
-                .get(key)
-                .ok_or(GeoArrowError::GeoParquet(format!(
-                    "Other GeoParquet metadata missing column {key}",
-                )))?;
+        for (key, left) in self.columns.iter() {
+            let Some(right) = other.columns.get(key) else {
+                continue;
+            };
 
             if left.encoding != right.encoding {
                 return Err(GeoArrowError::GeoParquet(format!(
@@ -603,34 +651,21 @@ impl GeoParquetMetadata {
                 )));
             }
 
-            if left.geometry_types != right.geometry_types {
-                return Err(GeoArrowError::GeoParquet(format!(
-                    "Different GeoParquet geometry types for column {key}",
-                )));
-            }
-
             if let (Some(left_bbox), Some(right_bbox)) = (&left.bbox, &right.bbox)
-                && left_bbox.len() != right_bbox.len()
+                && left_bbox.as_slice().len() != right_bbox.as_slice().len()
             {
                 return Err(GeoArrowError::GeoParquet(format!(
                     "Different bbox dimensions for column {key}",
                 )));
             }
 
-            match (left.crs.as_ref(), right.crs.as_ref()) {
-                (Some(left_crs), Some(right_crs)) => {
-                    if left_crs != right_crs {
-                        return Err(GeoArrowError::GeoParquet(format!(
-                            "Different GeoParquet CRS for column {key}",
-                        )));
-                    }
-                }
-                (Some(_), None) | (None, Some(_)) => {
-                    return Err(GeoArrowError::GeoParquet(format!(
-                        "Different GeoParquet CRS for column {key}",
-                    )));
-                }
-                (None, None) => (),
+            // Older writers omitted `crs` for an unknown CRS, so null matches a missing key.
+            let left_crs = left.crs.as_ref().filter(|crs| !crs.is_null());
+            let right_crs = right.crs.as_ref().filter(|crs| !crs.is_null());
+            if left_crs != right_crs || left.parquet_crs != right.parquet_crs {
+                return Err(GeoArrowError::GeoParquet(format!(
+                    "Different GeoParquet CRS for column {key}",
+                )));
             }
         }
 
@@ -665,6 +700,98 @@ impl GeoParquetMetadata {
     }
 }
 
+/// A GeoParquet specification version to write.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum GeoParquetVersion {
+    /// GeoParquet 1.0.0
+    V1_0,
+    /// GeoParquet 1.1.0
+    V1_1,
+    /// GeoParquet 2.0.0
+    #[default]
+    V2_0,
+}
+
+impl GeoParquetVersion {
+    /// The version string of the `geo` metadata key.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::V1_0 => "1.0.0",
+            Self::V1_1 => "1.1.0",
+            Self::V2_0 => "2.0.0",
+        }
+    }
+}
+
+/// A geo metadata bounding box, in the spec's flat-array form.
+///
+/// A 6-element bbox is always XYZ: GeoParquet has no 6-element XYM form
+/// (opengeospatial/geoparquet#300). The 8-element XYZM form arrives with GeoParquet 2.0.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "Vec<f64>", into = "Vec<f64>")]
+pub enum GeoParquetBbox {
+    /// `[xmin, ymin, xmax, ymax]`
+    XY([f64; 4]),
+    /// `[xmin, ymin, zmin, xmax, ymax, zmax]`
+    XYZ([f64; 6]),
+    /// `[xmin, ymin, zmin, mmin, xmax, ymax, zmax, mmax]`
+    XYZM([f64; 8]),
+}
+
+impl GeoParquetBbox {
+    /// The flat array: all minimums, then all maximums.
+    pub fn as_slice(&self) -> &[f64] {
+        match self {
+            Self::XY(v) => v,
+            Self::XYZ(v) => v,
+            Self::XYZM(v) => v,
+        }
+    }
+
+    /// Expand these bounds to also cover `other`.
+    ///
+    /// Errors if the two bboxes have different dimensions.
+    pub(crate) fn expand_to_include(&mut self, other: &GeoParquetBbox) -> GeoArrowResult<()> {
+        let (this, other) = match (self, other) {
+            (Self::XY(a), Self::XY(b)) => (a.as_mut_slice(), b.as_slice()),
+            (Self::XYZ(a), Self::XYZ(b)) => (a.as_mut_slice(), b.as_slice()),
+            (Self::XYZM(a), Self::XYZM(b)) => (a.as_mut_slice(), b.as_slice()),
+            _ => {
+                return Err(GeoArrowError::GeoParquet(
+                    "Different bbox dimensions".to_string(),
+                ));
+            }
+        };
+        let half = this.len() / 2;
+        for (bound, other_bound) in this[..half].iter_mut().zip(&other[..half]) {
+            *bound = bound.min(*other_bound);
+        }
+        for (bound, other_bound) in this[half..].iter_mut().zip(&other[half..]) {
+            *bound = bound.max(*other_bound);
+        }
+        Ok(())
+    }
+}
+
+impl TryFrom<Vec<f64>> for GeoParquetBbox {
+    type Error = String;
+
+    fn try_from(value: Vec<f64>) -> Result<Self, Self::Error> {
+        match value.len() {
+            4 => Ok(Self::XY(value.try_into().unwrap())),
+            6 => Ok(Self::XYZ(value.try_into().unwrap())),
+            8 => Ok(Self::XYZM(value.try_into().unwrap())),
+            len => Err(format!("Invalid bbox length {len}: expected 4, 6, or 8")),
+        }
+    }
+}
+
+impl From<GeoParquetBbox> for Vec<f64> {
+    fn from(value: GeoParquetBbox) -> Self {
+        value.as_slice().to_vec()
+    }
+}
+
 /// GeoParquet column metadata
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct GeoParquetColumnMetadata {
@@ -682,6 +809,7 @@ pub struct GeoParquetColumnMetadata {
     /// In addition, the following rules are used:
     ///
     /// - In case of 3D geometries, a `" Z"` suffix gets added (e.g. `["Point Z"]`).
+    /// - In case of measured geometries, a `" M"` or `" ZM"` suffix gets added (GeoParquet 2.0).
     /// - A list of multiple values indicates that multiple geometry types are present (e.g.
     ///   `["Polygon", "MultiPolygon"]`).
     /// - An empty array explicitly signals that the geometry types are not known.
@@ -696,8 +824,13 @@ pub struct GeoParquetColumnMetadata {
     /// [PROJJSON](https://proj.org/specifications/projjson.html) object representing the
     /// Coordinate Reference System (CRS) of the geometry. If the field is not provided, the
     /// default CRS is [OGC:CRS84](https://www.opengis.net/def/crs/OGC/1.3/CRS84), which means the
-    /// data in this column must be stored in longitude, latitude based on the WGS84 datum.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// data in this column must be stored in longitude, latitude based on the WGS84 datum. A
+    /// `null` value means that the CRS is unknown.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_crs",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub crs: Option<Value>,
 
     /// Winding order of exterior ring of polygons. If present must be `"counterclockwise"`;
@@ -706,14 +839,15 @@ pub struct GeoParquetColumnMetadata {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub orientation: Option<String>,
 
-    /// Name of the coordinate system for the edges. Must be one of `"planar"` or `"spherical"`.
-    /// The default value is `"planar"`.
+    /// Name of the coordinate system for the edges: `"planar"` or `"spherical"`, and from
+    /// GeoParquet 2.0 also `"vincenty"`, `"thomas"`, `"andoyer"` or `"karney"`. The default value
+    /// is `"planar"`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub edges: Option<String>,
 
     /// Bounding Box of the geometries in the file, formatted according to RFC 7946, section 5.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub bbox: Option<Vec<f64>>,
+    pub bbox: Option<GeoParquetBbox>,
 
     /// Coordinate epoch in case of a dynamic CRS, expressed as a decimal year.
     ///
@@ -737,6 +871,11 @@ pub struct GeoParquetColumnMetadata {
     // but it is used internally when determining how to encode the column
     #[serde(skip)]
     pub large_offsets: bool,
+
+    /// A CRS from a Parquet logical type that has no PROJJSON form, for metadata synthesized
+    /// from a file without a `geo` key.
+    #[serde(skip)]
+    pub(crate) parquet_crs: Option<Crs>,
 }
 
 impl GeoParquetColumnMetadata {
@@ -760,21 +899,86 @@ impl GeoParquetColumnMetadata {
 
 impl From<GeoParquetColumnMetadata> for Metadata {
     fn from(value: GeoParquetColumnMetadata) -> Self {
-        let edges = if let Some(edges) = value.edges {
-            if edges.as_str() == "spherical" {
-                Some(Edges::Spherical)
-            } else {
-                None
-            }
-        } else {
-            None
+        // "planar" is not an `Edges` value, so it maps to `None`.
+        let edges = value
+            .edges
+            .and_then(|name| serde_json::from_value(Value::String(name)).ok());
+        let crs = match (value.parquet_crs, value.crs) {
+            (Some(crs), _) => crs,
+            (None, None | Some(Value::Null)) => Crs::default(),
+            (None, Some(projjson)) => Crs::from_projjson(projjson),
         };
-        if let Some(crs) = value.crs {
-            Metadata::new(Crs::from_projjson(crs), edges)
-        } else {
-            Metadata::default()
-        }
+        Metadata::new(crs, edges)
     }
+}
+
+fn edges_for_algorithm(algorithm: EdgeInterpolationAlgorithm) -> GeoArrowResult<Edges> {
+    match algorithm {
+        EdgeInterpolationAlgorithm::SPHERICAL => Ok(Edges::Spherical),
+        EdgeInterpolationAlgorithm::VINCENTY => Ok(Edges::Vincenty),
+        EdgeInterpolationAlgorithm::THOMAS => Ok(Edges::Thomas),
+        EdgeInterpolationAlgorithm::ANDOYER => Ok(Edges::Andoyer),
+        EdgeInterpolationAlgorithm::KARNEY => Ok(Edges::Karney),
+        // Reading an unknown algorithm as planar would change what the edges mean.
+        other => Err(GeoArrowError::GeoParquet(format!(
+            "Unknown edge interpolation algorithm: {other:?}"
+        ))),
+    }
+}
+
+/// The `geo` metadata `edges` name of an [`Edges`] value.
+pub(crate) fn edges_name(edges: Edges) -> &'static str {
+    match edges {
+        Edges::Spherical => "spherical",
+        Edges::Vincenty => "vincenty",
+        Edges::Thomas => "thomas",
+        Edges::Andoyer => "andoyer",
+        Edges::Karney => "karney",
+    }
+}
+
+/// Split a Parquet logical-type `crs` into the `geo` metadata `crs` and, when the property names
+/// a CRS without PROJJSON, that CRS. See the GeoParquet 2.0 table in "`crs` Parquet property".
+fn parquet_crs(
+    crs: Option<&str>,
+    key_value_metadata: Option<&Vec<KeyValue>>,
+) -> GeoArrowResult<(Option<Value>, Option<Crs>)> {
+    let Some(crs) = crs.map(str::trim) else {
+        return Ok((None, None));
+    };
+    let projjson = if crs.starts_with('{') {
+        Some(crs)
+    } else if let Some(key) = crs.strip_prefix("projjson:") {
+        let value = key_value_metadata
+            .and_then(|kvs| kvs.iter().find(|kv| kv.key == key))
+            .and_then(|kv| kv.value.as_deref())
+            .ok_or_else(|| {
+                GeoArrowError::GeoParquet(format!(
+                    "Parquet crs property references missing file metadata key {key}"
+                ))
+            })?;
+        Some(value)
+    } else {
+        None
+    };
+    if let Some(projjson) = projjson {
+        let value = serde_json::from_str(projjson).map_err(|err| {
+            GeoArrowError::GeoParquet(format!("Invalid PROJJSON in Parquet crs property: {err}"))
+        })?;
+        return Ok((Some(value), None));
+    }
+
+    let named = match crs.strip_prefix("srid:") {
+        Some("0") => None,
+        Some(srid) => Some(Crs::from_srid(srid.to_string())),
+        None => Some(Crs::from_authority_code(crs.to_string())),
+    };
+    Ok((Some(Value::Null), named))
+}
+
+/// Keep an explicit `null` (unknown CRS) apart from a missing key (OGC:CRS84).
+fn deserialize_crs<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(deserializer).map(Some)
 }
 
 // TODO: deduplicate with `resolve_types` in `downcast.rs`
@@ -888,5 +1092,165 @@ mod test {
         );
 
         dbg!(&meta);
+    }
+
+    #[test]
+    fn bbox_serde_validates_length_and_round_trips() {
+        let err = serde_json::from_value::<GeoParquetMetadata>(serde_json::json!({
+            "version": "1.1.0",
+            "primary_column": "geom",
+            "columns": {
+                "geom": {"encoding": "WKB", "geometry_types": [], "bbox": [1.0, 2.0, 3.0]}
+            }
+        }))
+        .err()
+        .unwrap();
+        assert!(err.to_string().contains("bbox length"));
+
+        let xyzm = serde_json::json!([0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]);
+        let bbox: GeoParquetBbox = serde_json::from_value(xyzm.clone()).unwrap();
+        assert_eq!(
+            bbox,
+            GeoParquetBbox::XYZM([0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0])
+        );
+        assert_eq!(serde_json::to_value(&bbox).unwrap(), xyzm);
+    }
+
+    #[test]
+    fn logical_types_synthesize_geo_metadata() {
+        use parquet::file::metadata::FileMetaData;
+
+        let descr = crate::test::geometry_schema_descr(LogicalType::geography(
+            Some("EPSG:32633".to_string()),
+            Some(EdgeInterpolationAlgorithm::KARNEY),
+        ));
+        let file_meta = FileMetaData::new(1, 0, None, None, descr, None);
+        let meta = GeoParquetMetadata::from_parquet_meta(&file_meta)
+            .unwrap()
+            .unwrap();
+        assert_eq!(meta.version, "2.0.0");
+        assert_eq!(meta.primary_column, "geometry");
+        let column = &meta.columns["geometry"];
+        assert!(matches!(column.encoding, GeoParquetColumnEncoding::WKB));
+        assert!(column.geometry_types.is_empty());
+        assert_eq!(column.crs, Some(Value::Null));
+        assert_eq!(column.edges.as_deref(), Some("karney"));
+
+        let geoarrow_meta = Metadata::from(column.clone());
+        assert_eq!(geoarrow_meta.edges(), Some(Edges::Karney));
+        assert_eq!(
+            geoarrow_meta.crs(),
+            &Crs::from_authority_code("EPSG:32633".to_string())
+        );
+
+        let descr = crate::test::schema_descr("message schema { required binary name; }");
+        let file_meta = FileMetaData::new(1, 0, None, None, descr, None);
+        assert!(GeoParquetMetadata::from_parquet_meta(&file_meta).is_none());
+    }
+
+    #[test]
+    fn parquet_crs_property_forms() {
+        let inline = parquet_crs(Some(r#"{"type": "GeographicCRS"}"#), None).unwrap();
+        assert_eq!(
+            inline,
+            (Some(serde_json::json!({"type": "GeographicCRS"})), None)
+        );
+
+        let kv = vec![KeyValue::new(
+            "my_crs".to_string(),
+            r#"{"a": 1}"#.to_string(),
+        )];
+        let referenced = parquet_crs(Some("projjson:my_crs"), Some(&kv)).unwrap();
+        assert_eq!(referenced, (Some(serde_json::json!({"a": 1})), None));
+        assert!(parquet_crs(Some("projjson:absent"), Some(&kv)).is_err());
+
+        assert_eq!(parquet_crs(None, None).unwrap(), (None, None));
+        assert_eq!(
+            parquet_crs(Some("srid:0"), None).unwrap(),
+            (Some(Value::Null), None)
+        );
+        assert_eq!(
+            parquet_crs(Some("srid:4326"), None).unwrap(),
+            (Some(Value::Null), Some(Crs::from_srid("4326".to_string())))
+        );
+        assert_eq!(
+            parquet_crs(Some("EPSG:4326"), None).unwrap(),
+            (
+                Some(Value::Null),
+                Some(Crs::from_authority_code("EPSG:4326".to_string()))
+            )
+        );
+    }
+
+    #[test]
+    fn null_crs_differs_from_missing_crs() {
+        let parse = |json| serde_json::from_value::<GeoParquetColumnMetadata>(json).unwrap();
+        let null = parse(serde_json::json!({"encoding": "WKB", "geometry_types": [], "crs": null}));
+        let missing = parse(serde_json::json!({"encoding": "WKB", "geometry_types": []}));
+        assert_eq!(null.crs, Some(Value::Null));
+        assert_eq!(missing.crs, None);
+        assert_eq!(serde_json::to_value(null).unwrap()["crs"], Value::Null);
+    }
+
+    #[test]
+    fn try_update_is_order_independent() {
+        let meta_a: GeoParquetMetadata = serde_json::from_value(serde_json::json!({
+            "version": "1.1.0",
+            "primary_column": "geom",
+            "columns": {
+                "geom": {
+                    "encoding": "WKB",
+                    "geometry_types": ["MultiPolygon"],
+                    "bbox": [0.0, 0.0, 1.0, 1.0]
+                },
+                "geom3": {"encoding": "WKB", "geometry_types": ["Point"]}
+            }
+        }))
+        .unwrap();
+        let meta_b: GeoParquetMetadata = serde_json::from_value(serde_json::json!({
+            "version": "1.1.0",
+            "primary_column": "geom",
+            "columns": {
+                "geom": {
+                    "encoding": "WKB",
+                    "geometry_types": ["Polygon", "MultiPolygon"],
+                    "bbox": [-1.0, 0.5, 2.0, 0.75]
+                },
+                "geom2": {"encoding": "WKB", "geometry_types": ["Point"]},
+                "geom3": {"encoding": "WKB", "geometry_types": []}
+            }
+        }))
+        .unwrap();
+
+        let mut ab = meta_a.clone();
+        ab.try_update(&meta_b).unwrap();
+        let mut ba = meta_b.clone();
+        ba.try_update(&meta_a).unwrap();
+
+        for merged in [&ab, &ba] {
+            let geom = &merged.columns["geom"];
+            assert_eq!(geom.geometry_types.len(), 2);
+            assert_eq!(geom.bbox, Some(GeoParquetBbox::XY([-1.0, 0.0, 2.0, 1.0])));
+            assert!(merged.columns.contains_key("geom2"));
+            assert!(merged.columns["geom3"].geometry_types.is_empty());
+        }
+        assert_eq!(
+            ab.columns["geom"].geometry_types,
+            ba.columns["geom"].geometry_types
+        );
+    }
+
+    #[test]
+    fn bbox_expand_to_include() {
+        let mut bbox = GeoParquetBbox::XYZ([0.0, 0.0, 0.0, 1.0, 1.0, 1.0]);
+        bbox.expand_to_include(&GeoParquetBbox::XYZ([-1.0, 0.5, -2.0, 0.5, 3.0, 4.0]))
+            .unwrap();
+        assert_eq!(bbox, GeoParquetBbox::XYZ([-1.0, 0.0, -2.0, 1.0, 3.0, 4.0]));
+
+        let err = bbox
+            .expand_to_include(&GeoParquetBbox::XY([0.0, 0.0, 1.0, 1.0]))
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("bbox dimensions"));
     }
 }

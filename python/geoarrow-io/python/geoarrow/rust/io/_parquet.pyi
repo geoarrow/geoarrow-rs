@@ -270,6 +270,7 @@ class GeoParquetWriter:
         | str = "zstd(1)",
         writer_version: Literal["parquet_1_0", "parquet_2_0"] = "parquet_2_0",
         generate_covering: bool = False,
+        version: Literal["1.0", "1.1", "2.0"] = "2.0",
     ) -> None:
         """
         Create a new GeoParquetWriter.
@@ -285,7 +286,8 @@ class GeoParquetWriter:
             encoding: the geometry encoding to use. See [GeoParquetEncoding][geoarrow.rust.io.enums.GeoParquetEncoding] for more details on supported geometry encodings.
             compression: the compression algorithm to use. This can be either one of the strings in the `Literal` type, or a string that contains the compression level, like `gzip(9)` or `brotli(11)` or `zstd(22)`. The default is `zstd(1)`.
             writer_version: the Parquet writer version to use. Defaults to `"parquet_2_0"`.
-            generate_covering: If True, the writer will generate a bounding box column ([covering](https://github.com/opengeospatial/geoparquet/blob/v1.1.0%2Bp1/format-specs/geoparquet.md#covering)) for the geometries in the file. This is useful for spatially-indexed reads. Defaults to False.
+            generate_covering: If True, the writer will generate a bounding box column ([covering](https://github.com/opengeospatial/geoparquet/blob/v2.0.0/format-specs/geoparquet.md#covering)) for the geometries in the file. This is useful for spatially-indexed reads. Requires GeoParquet 1.1 or later. Defaults to False.
+            version: the GeoParquet specification version to write. 2.0 stores WKB with the Parquet GEOMETRY or GEOGRAPHY logical type, and needs a CRS that pyproj can convert to PROJJSON. The `"geoarrow"` encoding requires `"1.1"`. Defaults to `"2.0"`.
         """
     def __enter__(self) -> GeoParquetWriter: ...
     def __exit__(self, type, value, traceback): ...

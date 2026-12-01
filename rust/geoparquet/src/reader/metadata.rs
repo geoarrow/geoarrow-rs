@@ -11,22 +11,23 @@ use parquet::schema::types::SchemaDescriptor;
 
 use crate::metadata::GeoParquetMetadata;
 use crate::reader::parse::infer_geoarrow_schema;
-use crate::reader::spatial_filter::ParquetBboxStatistics;
+use crate::reader::spatial_filter::{
+    ParquetBboxStatistics, geometry_leaf_index, native_stats_bbox, native_stats_bboxes,
+};
 
 /// An extension trait to DRY some code across the file and dataset metadata.
 trait ArrowReaderMetadataExt {
     /// Access the [ArrowReaderMetadata] of this builder.
     fn reader_metadata(&self) -> &ArrowReaderMetadata;
 
-    /// The number of rows in this file.
-    fn num_rows(&self) -> usize {
-        self.reader_metadata()
-            .metadata()
-            .row_groups()
-            .iter()
-            .fold(0, |acc, row_group_meta| {
-                acc + usize::try_from(row_group_meta.num_rows()).unwrap()
-            })
+    /// The number of rows in this file, erroring on an invalid footer row count.
+    fn num_rows(&self) -> GeoArrowResult<usize> {
+        let num_rows = self.reader_metadata().metadata().file_metadata().num_rows();
+        usize::try_from(num_rows).map_err(|_| {
+            GeoArrowError::GeoParquet(format!(
+                "Parquet footer reports an invalid row count {num_rows}"
+            ))
+        })
     }
 
     /// The number of row groups in this file.
@@ -81,7 +82,7 @@ impl GeoParquetReaderMetadata {
             Arc::new(geo_meta?)
         } else {
             return Err(GeoArrowError::GeoParquet(
-                "No `geo` key in Parquet metadata".to_string(),
+                "No `geo` key and no GEOMETRY or GEOGRAPHY column in Parquet metadata".to_string(),
             ));
         };
         Ok(Self { meta, geo_meta })
@@ -132,8 +133,8 @@ impl GeoParquetReaderMetadata {
         )
     }
 
-    /// The number of rows in this file.
-    pub fn num_rows(&self) -> usize {
+    /// The number of rows in this file, erroring on an invalid footer row count.
+    pub fn num_rows(&self) -> GeoArrowResult<usize> {
         self.meta.num_rows()
     }
 
@@ -152,16 +153,25 @@ impl GeoParquetReaderMetadata {
         column_name: Option<&str>,
     ) -> GeoArrowResult<Option<geo_types::Rect>> {
         let (column_name, column_meta) = self.geo_meta.geometry_column(column_name)?;
-        let bbox_covering =
-            column_meta
-                .bbox_covering(column_name)
-                .ok_or(GeoArrowError::GeoParquet(format!(
-                    "No covering metadata found for column: {column_name}",
-                )))?;
-        let geo_statistics =
-            ParquetBboxStatistics::try_new(self.meta.parquet_schema(), &bbox_covering)?;
-        let row_group_meta = self.meta.metadata().row_group(row_group_idx);
-        Ok(Some(geo_statistics.get_bbox(row_group_meta)?))
+        let row_group_meta = self
+            .meta
+            .metadata()
+            .row_groups()
+            .get(row_group_idx)
+            .ok_or_else(|| {
+                GeoArrowError::GeoParquet(format!(
+                    "Row group index {row_group_idx} out of range: file has {} row groups",
+                    self.meta.metadata().num_row_groups()
+                ))
+            })?;
+        if let Some(bbox_covering) = column_meta.bbox_covering(column_name) {
+            let geo_statistics =
+                ParquetBboxStatistics::try_new(self.meta.parquet_schema(), &bbox_covering)?;
+            Ok(Some(geo_statistics.get_bbox(row_group_meta)?))
+        } else {
+            let leaf_idx = geometry_leaf_index(self.meta.parquet_schema(), column_name)?;
+            native_stats_bbox(row_group_meta, leaf_idx)
+        }
     }
 
     /// Get the bounds of all row groups.
@@ -170,19 +180,15 @@ impl GeoParquetReaderMetadata {
     /// in the metadata.
     pub fn row_groups_bounds(&self, column_name: Option<&str>) -> GeoArrowResult<RectArray> {
         let (column_name, column_meta) = self.geo_meta.geometry_column(column_name)?;
-        let bbox_covering =
-            column_meta
-                .bbox_covering(column_name)
-                .ok_or(GeoArrowError::GeoParquet(format!(
-                    "No covering metadata found for column: {column_name}",
-                )))?;
-
-        let geo_statistics =
-            ParquetBboxStatistics::try_new(self.meta.parquet_schema(), &bbox_covering)?;
-        geo_statistics.get_bboxes(
-            self.meta.metadata().row_groups(),
-            Arc::new(column_meta.clone().into()),
-        )
+        let metadata = Arc::new(column_meta.clone().into());
+        if let Some(bbox_covering) = column_meta.bbox_covering(column_name) {
+            let geo_statistics =
+                ParquetBboxStatistics::try_new(self.meta.parquet_schema(), &bbox_covering)?;
+            geo_statistics.get_bboxes(self.meta.metadata().row_groups(), metadata)
+        } else {
+            let leaf_idx = geometry_leaf_index(self.meta.parquet_schema(), column_name)?;
+            native_stats_bboxes(self.meta.metadata().row_groups(), leaf_idx, metadata)
+        }
     }
 
     /// Access the bounding box of the given column for the entire file
@@ -196,7 +202,7 @@ impl GeoParquetReaderMetadata {
         column_name: Option<&'a str>,
     ) -> GeoArrowResult<Option<&'a [f64]>> {
         let (_, column_meta) = self.geo_meta.geometry_column(column_name)?;
-        Ok(column_meta.bbox.as_deref())
+        Ok(column_meta.bbox.as_ref().map(|bbox| bbox.as_slice()))
     }
 
     /// Access the GeoArrow [`Metadata`] from the provided geometry column.
@@ -240,13 +246,14 @@ impl GeoParquetDatasetMetadata {
             return Err(GeoArrowError::GeoParquet("No files provided".to_string()));
         }
 
-        let mut schema: Option<SchemaRef> = None;
+        let mut schema: Option<(SchemaRef, &str)> = None;
         let mut geo_meta: Option<GeoParquetMetadata> = None;
-        for meta in metas.values() {
-            if let Some(_prior_schema) = &schema {
-                // TODO: check that schemas are equivalent
-            } else {
-                schema = Some(meta.schema().clone());
+        for (path, meta) in metas.iter() {
+            match &schema {
+                Some((first, first_path)) => {
+                    check_dataset_schema(first, first_path, meta.schema(), path)?
+                }
+                None => schema = Some((meta.schema().clone(), path)),
             }
 
             if let Some(new_geo_meta) =
@@ -261,9 +268,10 @@ impl GeoParquetDatasetMetadata {
             }
         }
 
+        let (schema, _) = schema.unwrap();
         Ok(Self {
             files: metas,
-            schema: schema.unwrap(),
+            schema,
             geo_meta: geo_meta
                 .ok_or(GeoArrowError::GeoParquet(
                     "Expected GeoParquet dataset to have Geo metadata".to_string(),
@@ -282,11 +290,15 @@ impl GeoParquetDatasetMetadata {
         &self.geo_meta
     }
 
-    /// The total number of rows across all files.
-    pub fn num_rows(&self) -> usize {
-        self.files
-            .values()
-            .fold(0, |acc, file| acc + file.num_rows())
+    /// The total number of rows across all files, erroring on an invalid or overflowing count.
+    pub fn num_rows(&self) -> GeoArrowResult<usize> {
+        self.files.values().try_fold(0usize, |acc, file| {
+            acc.checked_add(file.num_rows()?).ok_or_else(|| {
+                GeoArrowError::GeoParquet(
+                    "Total num_rows across dataset files overflows usize".to_string(),
+                )
+            })
+        })
     }
 
     /// The total number of row groups across all files
@@ -320,7 +332,7 @@ impl GeoParquetDatasetMetadata {
         column_name: Option<&'a str>,
     ) -> GeoArrowResult<Option<&'a [f64]>> {
         let (_, column_meta) = self.geo_meta.geometry_column(column_name)?;
-        Ok(column_meta.bbox.as_deref())
+        Ok(column_meta.bbox.as_ref().map(|bbox| bbox.as_slice()))
     }
 
     /// Access the GeoArrow [`Metadata`] from the provided geometry column.
@@ -333,5 +345,121 @@ impl GeoParquetDatasetMetadata {
     pub fn crs(&self, column_name: Option<&str>) -> GeoArrowResult<Crs> {
         let geoarrow_meta = self.geoarrow_metadata(column_name)?;
         Ok(geoarrow_meta.crs().clone())
+    }
+}
+
+/// Check that a dataset file has the first file's field names, nullability and data types, as
+/// a dataset read requires. Field metadata may differ.
+fn check_dataset_schema(
+    first: &SchemaRef,
+    first_path: &str,
+    schema: &SchemaRef,
+    path: &str,
+) -> GeoArrowResult<()> {
+    if first.fields().len() != schema.fields().len() {
+        return Err(GeoArrowError::GeoParquet(format!(
+            "Arrow schema of file {path} has {} columns but file {first_path} has {}",
+            schema.fields().len(),
+            first.fields().len()
+        )));
+    }
+
+    for (first_field, field) in first.fields().iter().zip(schema.fields()) {
+        if first_field.name() != field.name()
+            || first_field.is_nullable() != field.is_nullable()
+            || !first_field.data_type().equals_datatype(field.data_type())
+        {
+            return Err(GeoArrowError::GeoParquet(format!(
+                "Arrow schema of file {path} does not match file {first_path}: field {} ({}, nullable {}) vs field {} ({}, nullable {})",
+                field.name(),
+                field.data_type(),
+                field.is_nullable(),
+                first_field.name(),
+                first_field.data_type(),
+                first_field.is_nullable()
+            )));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use crate::test::{arrow_meta, schema_descr};
+
+    #[test]
+    fn num_rows_with_negative_footer_count_errors() {
+        let meta = arrow_meta(schema_descr("message schema { required double x; }"), -5);
+        let err = ArrowReaderMetadataExt::num_rows(&meta).unwrap_err();
+        assert!(err.to_string().contains("invalid row count"));
+    }
+
+    #[test]
+    fn dataset_with_mismatched_schemas_errors() {
+        let a = arrow_meta(schema_descr("message schema { required double x; }"), 0);
+        let b = arrow_meta(schema_descr("message schema { required int64 y; }"), 0);
+        let metas = IndexMap::from([("a".to_string(), a), ("b".to_string(), b)]);
+        let err = GeoParquetDatasetMetadata::from_files(metas).err().unwrap();
+        assert!(err.to_string().contains("does not match"));
+    }
+
+    #[test]
+    fn row_group_bounds_with_out_of_range_index_errors() {
+        let arrow = arrow_meta(
+            schema_descr(
+                "message schema { required group geom { required double x; required double y; } }",
+            ),
+            0,
+        );
+        let geo_meta: GeoParquetMetadata = serde_json::from_value(serde_json::json!({
+            "version": "1.1.0",
+            "primary_column": "geom",
+            "columns": {"geom": {"encoding": "point", "geometry_types": ["Point"]}}
+        }))
+        .unwrap();
+        let meta = GeoParquetReaderMetadata::new(arrow, geo_meta);
+        let err = meta.row_group_bounds(0, None).unwrap_err();
+        assert!(err.to_string().contains("out of range"));
+    }
+
+    #[test]
+    fn row_group_bounds_from_native_geo_statistics() {
+        use geoarrow_array::GeoArrowArray;
+        use parquet::geospatial::bounding_box::BoundingBox;
+
+        let arrow = crate::test::native_stats_arrow_meta(&[
+            Some(BoundingBox::new(1.0, 2.0, 3.0, 4.0)),
+            None,
+            Some(BoundingBox::new(170.0, -170.0, 0.0, 1.0)),
+        ]);
+        let meta = GeoParquetReaderMetadata::from_arrow_meta(arrow).unwrap();
+        assert_eq!(meta.geo_metadata().primary_column, "geometry");
+
+        let bounds = meta.row_group_bounds(0, None).unwrap().unwrap();
+        assert_eq!((bounds.min().x, bounds.max().y), (1.0, 4.0));
+        assert!(meta.row_group_bounds(1, None).unwrap().is_none());
+        let wrapped = meta.row_group_bounds(2, None).unwrap().unwrap();
+        assert_eq!((wrapped.min().x, wrapped.max().x), (-180.0, 180.0));
+
+        let all = meta.row_groups_bounds(None).unwrap();
+        assert_eq!((all.len(), all.is_null(1)), (3, true));
+    }
+
+    #[test]
+    fn dataset_schema_check_ignores_field_metadata_only() {
+        use arrow_schema::{DataType, Field, Schema};
+
+        let first: SchemaRef =
+            Arc::new(Schema::new(vec![Field::new("name", DataType::Utf8, false)]));
+        let with_metadata: SchemaRef = Arc::new(Schema::new(vec![
+            Field::new("name", DataType::Utf8, false)
+                .with_metadata([("PARQUET:field_id".to_string(), "1".to_string())]),
+        ]));
+        assert!(check_dataset_schema(&first, "a", &with_metadata, "b").is_ok());
+
+        let nullable: SchemaRef =
+            Arc::new(Schema::new(vec![Field::new("name", DataType::Utf8, true)]));
+        assert!(check_dataset_schema(&first, "a", &nullable, "b").is_err());
     }
 }
