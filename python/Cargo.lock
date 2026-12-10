@@ -1102,7 +1102,7 @@ dependencies = [
  "geozero",
  "num-traits",
  "wkb",
- "wkt",
+ "wkt 0.15.0",
 ]
 
 [[package]]
@@ -1113,7 +1113,7 @@ dependencies = [
  "geo-traits",
  "geoarrow-array",
  "geoarrow-schema",
- "wkt",
+ "wkt 0.15.0",
 ]
 
 [[package]]
@@ -1259,7 +1259,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_with",
- "wkt",
+ "wkt 0.15.0",
 ]
 
 [[package]]
@@ -1273,7 +1273,7 @@ dependencies = [
  "log",
  "serde_json",
  "thiserror 2.0.18",
- "wkt",
+ "wkt 0.14.0",
 ]
 
 [[package]]
@@ -4236,6 +4236,19 @@ name = "wkt"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "efb2b923ccc882312e559ffaa832a055ba9d1ac0cc8e86b3e25453247e4b81d7"
+dependencies = [
+ "geo-traits",
+ "geo-types",
+ "log",
+ "num-traits",
+ "thiserror 1.0.69",
+]
+
+[[package]]
+name = "wkt"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c9ea54d13e287a50e6e6535389106d309fdbdc491a33a1b570260c4ee7f5b61b"
 dependencies = [
  "geo-traits",
  "geo-types",
