@@ -15,8 +15,12 @@ pub fn set_panic_hook() {
 }
 
 /// Convert vec to OffsetsBuffer
+///
+/// # Panics
+///
+/// Panics if `v` is empty, contains negative values, or is not monotonically non-decreasing.
 pub fn vec_to_offsets(v: Vec<i32>) -> OffsetBuffer<i32> {
-    unsafe { OffsetBuffer::new_unchecked(v.into()) }
+    OffsetBuffer::new(v.into())
 }
 
 // A macro to provide `println!(..)`-style syntax for `console.log` logging.
@@ -33,5 +37,34 @@ macro_rules! log {
 macro_rules! log {
     ( $( $t:tt )* ) => {
         println!("LOG - {}", format!( $( $t )* ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::vec_to_offsets;
+
+    #[test]
+    fn vec_to_offsets_accepts_valid_offsets() {
+        let offsets = vec_to_offsets(vec![0, 2, 2, 5]);
+        assert_eq!(offsets.as_ref(), &[0, 2, 2, 5]);
+    }
+
+    #[test]
+    #[should_panic]
+    fn vec_to_offsets_rejects_negative_offset() {
+        let _ = vec_to_offsets(vec![-5, 0]);
+    }
+
+    #[test]
+    #[should_panic]
+    fn vec_to_offsets_rejects_decreasing_offsets() {
+        let _ = vec_to_offsets(vec![0, 5, 2]);
+    }
+
+    #[test]
+    #[should_panic]
+    fn vec_to_offsets_rejects_empty_vec() {
+        let _ = vec_to_offsets(vec![]);
     }
 }
